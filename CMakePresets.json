@@ -1,0 +1,24 @@
+{
+  "version": 6,
+  "configurePresets": [
+    {
+      "name": "release",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/release",
+      "toolchainFile": "${sourceDir}/third_party/vcpkg/scripts/buildsystems/vcpkg.cmake",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "VCPKG_TARGET_TRIPLET": "x64-windows",
+        "VCPKG_INSTALLED_DIR": "${sourceDir}/build/vcpkg_installed"
+      },
+      "environment": {
+        "VCPKG_DISABLE_METRICS": "1",
+        "VCPKG_ROOT": "${sourceDir}/third_party/vcpkg",
+        "VCPKG_DEFAULT_BINARY_CACHE": "${sourceDir}/third_party/vcpkg_cache",
+        "VCPKG_DOWNLOADS": "${sourceDir}/third_party/vcpkg_downloads"
+      }
+    }
+  ],
+  "buildPresets": [{ "name": "release", "configurePreset": "release" }],
+  "testPresets": [{ "name": "release", "configurePreset": "release", "output": { "outputOnFailure": true }, "execution": { "jobs": 2 } }]
+}

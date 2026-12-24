@@ -1,0 +1,2 @@
+# cmd.exe อ่านไฟล์ .cmd ที่ขึ้นบรรทัดแบบ LF ผิดได้
+*.cmd text eol=crlf

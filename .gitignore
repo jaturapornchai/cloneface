@@ -1,0 +1,13 @@
+# ข้อมูลใบหน้า ห้ามเข้า git
+/photos/
+/head/
+/out/
+
+# ดาวน์โหลดใหม่ได้ด้วย cmake/fetch_deps.cmake
+/models/
+/third_party/
+/tests/data/
+
+/build/
+.claude/settings.local.json
+.env*
