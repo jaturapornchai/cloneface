@@ -10,6 +10,7 @@
 #include <string_view>
 
 #include "live_face/noise.h"
+#include "live_face/one_euro.h"
 
 namespace cloneface {
 namespace {
@@ -88,6 +89,7 @@ constexpr float kShutStart = 0.27f, kShutFull = 0.62f, kWinkStart = 0.12f, kWink
 // มองลงหรือหยีตา (ยิ้ม) ช่องตาก็แคบลง มีช่องสีหน้าของมันเองแล้ว ห้ามนับซ้ำเป็นหลับตา
 constexpr float kLidDown = 0.5f, kLidSquint = 0.3f, kMostNarrowed = 0.35f;
 constexpr float kReopenTime = 0.035f;
+constexpr float kLidRest = 0.40f;  // หน้านิ่งของโมเดลเปลือกตาตกถึงรูม่านตา ดูเหม่อ จึงยกไว้เท่านี้
 // สายตา: ความกว้างตา 30 มม. ต่อรัศมีลูกตา 12 มม.
 constexpr float kEyeRatio = 30.0f / 12.0f;
 constexpr float kIrisForward = 0.11f;  // ต่อความกว้างตา
@@ -110,27 +112,6 @@ const Eigen::Array3f kSwayLimit(0.12f, 0.03f, 0.08f);
 // จังหวะเวลา (วินาที)
 constexpr float kHold = 0.4f, kRelax = 0.6f, kEnter = 0.15f, kBreathRate = 0.25f, kBlinkEvery = 4.0f;
 constexpr float kCameraFrame = 1.0f / 30, kShortFrame = 1.0f / 120, kLongFrame = 1.0f / 15;
-constexpr float kSpeedCutoff = 1.0f;
-
-// One Euro filter: นิ่งเมื่อค่าแทบไม่เปลี่ยน ตามทันเมื่อขยับเร็ว
-struct OneEuro {
-  float min_cutoff, beta;
-  Eigen::ArrayXf value{}, speed{};
-
-  const Eigen::ArrayXf& operator()(const Eigen::ArrayXf& x, float dt) {
-    if (value.size() != x.size()) {
-      value = x;
-      speed = Eigen::ArrayXf::Zero(x.size());
-      return value;
-    }
-    const float turn = 2 * kPi * dt;
-    speed += turn * kSpeedCutoff / (turn * kSpeedCutoff + 1) * ((x - value) / dt - speed);
-    const Eigen::ArrayXf rate = turn * (min_cutoff + beta * speed.abs());
-    value += rate / (rate + 1) * (x - value);
-    return value;
-  }
-  void reset() { value.resize(0); }
-};
 
 int shape_index(std::string_view name) {
   const auto found = std::find(kBlendshapeNames.begin(), kBlendshapeNames.end(), name);
@@ -422,7 +403,7 @@ void Performer::State::eyes(const Measure& raw, float dt, Eigen::ArrayXf& out) {
     const EyeChannels& eye = channels.eyes[static_cast<std::size_t>(e)];
     const float open = 1 - closed[e];
     out[eye.closed] = closed[e];
-    out[eye.raiser] *= open;
+    out[eye.raiser] = (kLidRest + (1 - kLidRest) * out[eye.raiser]) * open;
     out[eye.turn_left] = std::max(0.0f, look.x()) / kMaxYaw;
     out[eye.turn_right] = std::max(0.0f, -look.x()) / kMaxYaw;
     out[eye.up] = std::max(0.0f, -look.y()) / kMaxPitch;
@@ -460,7 +441,10 @@ Eigen::ArrayXf Performer::State::frame_at(double seconds) const {
   const float gone = smooth(kHold, kHold + kRelax, static_cast<float>(seconds - seen));
   if (gone > 0) {
     Eigen::ArrayXf resting = Eigen::ArrayXf::Zero(frame.size());
-    for (const EyeChannels& eye : channels.eyes) resting[eye.closed] = idle_blink(seconds);
+    for (const EyeChannels& eye : channels.eyes) {
+      resting[eye.closed] = idle_blink(seconds);
+      resting[eye.raiser] = kLidRest * (1 - resting[eye.closed]);
+    }
     frame += gone * (resting - frame);
   }
   const float in = smooth(0.0f, kEnter, static_cast<float>(seconds - entered));

@@ -14,6 +14,7 @@
 #include <Eigen/Geometry>
 
 #include "core/gnm_model.h"
+#include "live_face/gaze.h"
 #include "live_face/performer.h"
 
 namespace fs = std::filesystem;
@@ -136,7 +137,10 @@ std::unique_ptr<Rig> settled(const FaceObservation& neutral) {
 
 float largest(const ActorPose& pose) {
   float result = 0;
-  for (const float v : pose.expression) result = std::max(result, std::abs(v));
+  for (std::size_t i = 0; i < pose.expression.size(); ++i) {
+    if (names[i].starts_with("upper_lid_raiser")) continue;  // หน้านิ่งยกเปลือกตาไว้เสมอ ไม่ให้ดูเหม่อ
+    result = std::max(result, std::abs(pose.expression[i]));
+  }
   return result;
 }
 
@@ -167,6 +171,7 @@ void test_calibration(const FaceObservation& base) {
   at_most("เห็นหน้า 1.2 วินาทีแล้วจำเสร็จ", rig.performer.calibrating(), 0);
   const ActorPose still = rig.run(base, 1.0);
   at_most("หน้านิ่ง: ช่องสีหน้ามากสุด", largest(still), 0.02);
+  at_least("หน้านิ่ง: เปลือกตาบนพ้นรูม่านตา", value(still, "upper_lid_raiser_l"), 0.35);
   at_most("หน้านิ่ง: มุมหัว (องศา)", head_of(still).norm(), 0.5);
   at_most("หน้านิ่ง: มุมตา (องศา)", std::hypot(eye_yaw(still), eye_pitch(still)), 0.5);
   at_most("หน้านิ่ง: ไหล่เอน (เมตร)", still.sway.norm(), 0.001);
@@ -297,6 +302,40 @@ void test_eye_contact(const FaceObservation& base) {
   rig->performer.calibrate();
   rig->run(turned(base, Eigen::Vector3f::UnitY(), -30), 2);
   at_most("กด Space ขณะหัน: จำทันที", rig->performer.calibrating() ? 1 : 0, 0);
+}
+
+// ตาสองข้างต้องเล็งมาที่คนดู ไม่ใช่มองขนานกันทะลุคนดูไป
+void test_focus() {
+  Eigen::Matrix<float, 3, cloneface::kJointCount> joints;
+  joints << 0, 0, 0.032f, -0.032f, 0.18f, 0.26f, 0.303f, 0.303f, 0, 0.02f, 0.099f, 0.099f;
+  const std::vector<std::int32_t> parents = {-1, 0, 1, 1};
+  // ระยะที่แนวสายตาผ่านห่างจากจุดหมาย (เมตร) ข้างที่แย่กว่า
+  const auto miss = [&](const ActorPose& pose, const Eigen::Vector3f& at) {
+    const auto transforms = cloneface::joint_transforms<float>(joints, pose.rotations, parents);
+    float worst = 0;
+    for (const std::size_t eye : {2, 3}) {
+      const Eigen::Vector3f from = transforms[eye].leftCols<3>() * joints.col(static_cast<Eigen::Index>(eye)) + transforms[eye].col(3) + pose.sway;
+      worst = std::max(worst, (at - from).cross(transforms[eye].col(2).normalized()).norm());
+    }
+    return worst;
+  };
+  const Eigen::Vector3f viewer(0, 0.29f, 0.82f);
+  ActorPose pose;
+  at_least("ก่อนปรับ: ตาขนานกัน พลาดคนดู (ม.)", miss(pose, viewer), 0.03);
+  cloneface::focus_eyes(pose, joints, parents, viewer);
+  at_most("มองคนดู: สองตาเล็งจุดเดียวกัน (ม.)", miss(pose, viewer), 0.002);
+  pose = {};
+  pose.rotations(1, cloneface::kHead) = 20 * kDegree;
+  pose.rotations(1, cloneface::kLeftEye) = pose.rotations(1, cloneface::kRightEye) = -20 * kDegree;
+  pose.sway = {0.05f, 0, 0.02f};
+  cloneface::focus_eyes(pose, joints, parents, viewer);
+  at_most("หันหน้าและเอนตัวแต่ยังมองคนดู (ม.)", miss(pose, viewer), 0.002);
+  pose = {};
+  cloneface::focus_eyes(pose, joints, parents, {0, -0.4f, 4.6f});
+  at_most("ดูเต็มตัวจากระยะไกล (ม.)", miss(pose, {0, -0.4f, 4.6f}), 0.01);
+  pose = {};
+  cloneface::focus_eyes(pose, joints, parents, {0.8f, 0.3f, 0});
+  at_most("หมุนไปดูด้านข้าง: ตาไม่เหลือกตาม (องศา)", std::abs((eye_yaw(pose) + pose.rotations(1, cloneface::kRightEye) / kDegree) / 2), 1);
 }
 
 void test_head(const FaceObservation& base) {

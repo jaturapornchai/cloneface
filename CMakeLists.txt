@@ -80,23 +80,47 @@ add_custom_command(TARGET draw_landmarks POST_BUILD
 
 add_library(cloneface_live STATIC
   src/live_face/face_geometry.cpp
-  src/live_face/face_tracker.cpp)
+  src/live_face/face_tracker.cpp
+  src/live_face/glasses_detector.cpp
+  src/live_face/hand_tracker.cpp
+  src/live_face/model_image.cpp)
 target_link_libraries(cloneface_live PUBLIC cloneface_core PRIVATE opencv_imgproc)
 target_compile_options(cloneface_live PRIVATE /W4 /utf-8 /external:anglebrackets /external:W0)
 
-add_library(cloneface_performer STATIC src/live_face/performer.cpp)
+add_library(cloneface_performer STATIC
+  src/live_face/arms.cpp
+  src/live_face/gaze.cpp
+  src/live_face/hand_shape.cpp
+  src/live_face/limbs.cpp
+  src/live_face/performer.cpp)
 target_link_libraries(cloneface_performer PUBLIC cloneface_live)
 target_compile_options(cloneface_performer PRIVATE /W4 /utf-8 /external:anglebrackets /external:W0)
 
 add_library(cloneface_stage STATIC
+  src/live_face/critter_model.cpp
+  src/live_face/critters.cpp
   src/live_face/face_builder.cpp
+  src/live_face/gpu_model.cpp
+  src/live_face/glasses.cpp
   src/live_face/hair.cpp
   src/live_face/outfit.cpp
   src/live_face/photo_face.cpp
   src/live_face/scene.cpp
+  src/live_face/scenes/castle.cpp
+  src/live_face/scenes/crystal.cpp
+  src/live_face/scenes/dinosaur.cpp
+  src/live_face/scenes/egypt.cpp
+  src/live_face/scenes/future.cpp
+  src/live_face/scenes/japan.cpp
+  src/live_face/scenes/roman.cpp
+  src/live_face/scenes/thai.cpp
+  src/live_face/scenes/underwater.cpp
+  src/live_face/scenes/volcano.cpp
   src/live_face/sdf.cpp
-  src/live_face/stage.cpp)
-target_link_libraries(cloneface_stage PUBLIC cloneface_build PRIVATE opencv_imgcodecs opencv_imgproc)
+  src/live_face/stage.cpp
+  src/live_face/virtual_camera.cpp
+  src/live_face/weather.cpp)
+target_link_libraries(cloneface_stage PUBLIC cloneface_build cloneface_performer PRIVATE opencv_imgcodecs opencv_imgproc)
 target_compile_options(cloneface_stage PRIVATE /W4 /utf-8 /external:anglebrackets /external:W0)
 
 add_executable(live_face src/live_face/main.cpp src/live_face/panel.cpp src/capture/cameras.cpp)
@@ -137,3 +161,15 @@ target_link_libraries(test_phase5 PRIVATE cloneface_performer nlohmann_json::nlo
 target_compile_options(test_phase5 PRIVATE /W4 /utf-8 /external:anglebrackets /external:W0)
 add_test(NAME phase5 COMMAND test_phase5 ${CMAKE_SOURCE_DIR})
 add_dependencies(test_phase5 draw_landmarks) # ใช้ libLiteRt.dll ที่คัดลอกไว้ร่วมกัน
+
+add_executable(test_phase6 tests/test_phase6.cpp)
+target_link_libraries(test_phase6 PRIVATE cloneface_stage opencv_imgcodecs opencv_imgproc)
+target_compile_options(test_phase6 PRIVATE /W4 /utf-8 /external:anglebrackets /external:W0)
+add_test(NAME phase6 COMMAND test_phase6 ${CMAKE_SOURCE_DIR})
+add_dependencies(test_phase6 draw_landmarks) # ใช้ libLiteRt.dll ที่คัดลอกไว้ร่วมกัน
+
+add_executable(test_phase7 tests/test_phase7.cpp)
+target_link_libraries(test_phase7 PRIVATE cloneface_stage opencv_imgproc)
+target_compile_options(test_phase7 PRIVATE /W4 /utf-8 /external:anglebrackets /external:W0)
+add_test(NAME phase7 COMMAND test_phase7 ${CMAKE_SOURCE_DIR})
+add_dependencies(test_phase7 draw_landmarks) # ใช้ libLiteRt.dll ที่คัดลอกไว้ร่วมกัน

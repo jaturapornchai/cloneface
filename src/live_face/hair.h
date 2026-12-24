@@ -9,7 +9,6 @@
 namespace cloneface {
 
 struct Hair {
-  std::wstring name;
   std::vector<ModelPart> parts;  // ว่างเมื่อไม่มีผม
 };
 
@@ -19,6 +18,7 @@ struct HairColor {
 };
 
 std::size_t hair_count();
+const wchar_t* hair_name(std::size_t index);
 // ผมงอกจากหนังศีรษะของหน้านี้ จึงต้องสร้างใหม่เมื่อเปลี่ยนหน้า
 Hair build_hair(std::size_t index, const Face& face);
 

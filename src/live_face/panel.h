@@ -9,11 +9,11 @@
 
 namespace cloneface {
 
-inline constexpr std::size_t kPanelRows = 5;  // หน้าตา ทรงผม สีผม เสื้อผ้า ฉาก
+inline constexpr std::size_t kPanelRows = 8;  // หน้าตา ทรงผม สีผม เสื้อผ้า แว่นตา ฉาก อากาศ สัตว์
 
 // ปุ่มหนึ่งปุ่มบนแผง index คือแถว (ปุ่มลูกศร) หรือระยะซูม
 struct Control {
-  enum class Kind { kNone, kPrevious, kNext, kZoom, kCalibrate, kRandom };
+  enum class Kind { kNone, kPrevious, kNext, kZoom, kCalibrate, kRandom, kSend };
   Kind kind = Kind::kNone;
   int index = 0;
   bool operator==(const Control&) const = default;
@@ -25,6 +25,7 @@ enum class Signal { kOff, kGood, kWait, kBad };  // สีจุดหน้า�
 struct PanelContent {
   std::array<std::wstring, kPanelRows> values;
   int zoom = 0;  // ปุ่มซูมที่ตรงกับภาพ -1 คือไม่ตรงปุ่มไหน
+  bool sending = false;  // กำลังส่งภาพเป็นกล้อง
   std::wstring status;
   Signal signal = Signal::kOff;
   std::wstring preview_note;  // ข้อความในกรอบกล้องเมื่อไม่มีภาพ
@@ -62,7 +63,7 @@ class Panel {
   void begin(cv::Size window) const;
   void fill(const cv::Rect2f& area, float radius, const cv::Vec4f& rgba) const;
   void paint(const GpuTexture& texture, const cv::Rect2f& area, float radius) const;
-  void draw_buttons(int zoom, Control hover, Control pressed) const;
+  void draw_buttons(const PanelContent& content, Control hover, Control pressed) const;
   void compose(const PanelContent& content);
 
   GpuProgram program_;

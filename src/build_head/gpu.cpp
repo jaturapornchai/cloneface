@@ -71,6 +71,20 @@ Gpu::Gpu(const std::string& title, cv::Size size, cv::Point position) {
   open(size, title.c_str());
 }
 
+Gpu::Gpu(const Gpu& shared) : shares_(true) {
+  glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
+  window_ = glfwCreateWindow(16, 16, "cloneface", nullptr, shared.window_);
+  if (window_ == nullptr) throw std::runtime_error("เตรียมการ์ดจอสำหรับ thread ที่สองไม่ได้");
+}
+
+void Gpu::use() const {
+  glfwMakeContextCurrent(window_);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glPixelStorei(GL_PACK_ALIGNMENT, 1);
+}
+
+void Gpu::release() { glfwMakeContextCurrent(nullptr); }
+
 void Gpu::open(cv::Size size, const char* title) {
   glfwWindowHint(GLFW_CONTEXT_VERSION_MAJOR, 4);
   glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 5);
@@ -85,7 +99,13 @@ void Gpu::open(cv::Size size, const char* title) {
   glPixelStorei(GL_PACK_ALIGNMENT, 1);
 }
 
-Gpu::~Gpu() { glfwTerminate(); }
+Gpu::~Gpu() {
+  if (shares_) {
+    glfwDestroyWindow(window_);
+  } else {
+    glfwTerminate();
+  }
+}
 
 std::string Gpu::name() const { return reinterpret_cast<const char*>(glGetString(GL_RENDERER)); }
 

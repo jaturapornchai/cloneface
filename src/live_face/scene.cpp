@@ -2,14 +2,18 @@
 
 #include <Eigen/Geometry>
 #include <Eigen/LU>
-#include <array>
+#include <algorithm>
+
+#include "live_face/scene_style.h"
+#include "live_face/weather.h"
 
 namespace cloneface {
 namespace {
 
 constexpr int kMaxSamples = 40;  // จำนวนภาพที่เฉลี่ยก่อนหยุดคำนวณฉาก
 // วาดทีละแถบต่อเฟรม ฉากหนักจึงไม่ทำให้ตัวละครกระตุก ระหว่างกล้องขยับใช้ภาพย่อแทน
-constexpr int kBands = 10, kPreviewScale = 3;
+constexpr int kPreviewScale = 3;
+constexpr double kFrameBudget = 3.5;  // มิลลิวินาทีของการ์ดจอต่อเฟรม
 const cv::Size kEnvironmentSize(512, 256);
 
 constexpr char kVertex[] = R"(#version 450
@@ -28,6 +32,7 @@ uniform vec3 eye, sun, sun_color;
 uniform vec2 pixel;
 uniform int sample_index;
 uniform bool panorama;
+uniform float gloom, rain, snow;  // อากาศนอกอาคาร
 const float F = -1.232;
 const float PI = 3.14159265;
 float seed;
@@ -52,6 +57,7 @@ vec2 add(vec2 a, float d, float m) { return d < a.x ? vec2(d, m) : a; }
 
 vec2 map(vec3 p);
 vec3 sky(vec3 rd);
+float entrance(vec3 ro, vec3 rd);  // ระยะที่แสงเริ่มเดิน ใช้มองทะลุผนังเมื่อกล้องอยู่นอกห้อง
 vec3 shade(vec3 p, vec3 n, vec3 rd, float m, float t);
 
 vec3 normal_at(vec3 p, float e) {
@@ -104,13 +110,18 @@ void main() {
     vec4 far = unproject * vec4(ndc + jitter, 1, 1);
     rd = normalize(far.xyz / far.w - eye);
   }
-  vec3 color = trace(ro, rd, 90.0);
+  vec3 color = trace(ro + rd * entrance(ro, rd), rd, 90.0);
   result = vec4(min(color, vec3(24)), 1.0 / float(sample_index + 1));
 }
 )";
 
 constexpr char kRoom[] = R"(
 const vec3 WINDOW = vec3(2.68, 0.42, 0.75);
+float entrance(vec3 ro, vec3 rd) {
+  vec3 low = vec3(-2.78, F, -2.68), high = vec3(2.36, 1.53, 5.98), a = (low - ro) / rd, b = (high - ro) / rd;
+  vec3 near = min(a, b);
+  return max(max(near.x, max(near.y, near.z)), 0.0);
+}
 float book_height(float cell) { return 0.115 + 0.055 * hash1(cell * 7.7); }
 vec2 map(vec3 p) {
   vec2 d = vec2(p.y - F + 0.012, 1);
@@ -185,7 +196,8 @@ vec2 map(vec3 p) {
 }
 vec3 sky(vec3 rd) {
   vec3 far = mix(vec3(0.55, 0.72, 0.42), vec3(0.75, 0.9, 1.15), smoothstep(-0.05, 0.12, rd.y + 0.05 * fbm(rd * 14.0, 3)));
-  return far * 5.0;
+  far = mix(far, mix(vec3(0.42, 0.47, 0.50), vec3(0.80, 0.86, 0.92), snow), gloom * 0.85);
+  return far * mix(5.0, 2.2, gloom);
 }
 vec3 shade(vec3 p, vec3 n, vec3 rd, float m, float t) {
   vec3 base = vec3(0.7);
@@ -243,7 +255,7 @@ vec3 shade(vec3 p, vec3 n, vec3 rd, float m, float t) {
   vec3 to = WINDOW + vec3(-0.1, 0, 0) - p;
   float r2 = dot(to, to);
   to /= sqrt(r2);
-  light += vec3(0.80, 0.95, 1.15) * 3.6 * max(dot(n, to) * 0.7 + 0.3, 0.0) * max(to.x, 0.0) / (1.0 + r2) * ao;
+  light += vec3(0.80, 0.95, 1.15) * mix(3.6, 1.7, gloom) * max(dot(n, to) * 0.7 + 0.3, 0.0) * max(to.x, 0.0) / (1.0 + r2) * ao;
   vec3 lamp = vec3(-2.35, F + 1.60, -2.2) - p;
   float l2 = dot(lamp, lamp);
   light += vec3(1.0, 0.56, 0.24) * 1.1 * max(dot(n, lamp / sqrt(l2)) * 0.6 + 0.4, 0.0) / (0.15 + l2) * ao;
@@ -254,13 +266,14 @@ vec3 shade(vec3 p, vec3 n, vec3 rd, float m, float t) {
     vec3 r = reflect(rd, n);
     float fresnel = 0.04 + 0.96 * pow(1.0 - max(dot(-rd, n), 0.0), 5.0);
     float window = smoothstep(1.35, 0.9, length((p + r * (2.6 - p.x) / max(r.x, 0.01) - WINDOW).yz / vec2(1.0, 1.5))) * step(0.01, r.x);
-    color += fresnel * gloss * 4.0 * window * vec3(2.4, 2.8, 3.2);
+    color += fresnel * gloss * 4.0 * window * vec3(2.4, 2.8, 3.2) * mix(1.0, 0.4, gloom);
   }
   return color;
 }
 )";
 
 constexpr char kOutdoor[] = R"(
+float entrance(vec3 ro, vec3 rd) { return 0.0; }
 float ground(vec2 p) {
   float r = length(p);
   return F - 0.05 * smoothstep(1.68, 1.60, r) + smoothstep(3.0, 26.0, r) * (3.2 * noise(vec3(p * 0.085, 1.0)) - 0.7) + smoothstep(1.7, 3.0, r) * 0.10 * noise(vec3(p * 0.9, 4.0));
@@ -307,6 +320,7 @@ vec2 map(vec3 p) {
   }
   return d;
 }
+vec3 haze() { return mix(vec3(0.60, 0.77, 0.97), mix(vec3(0.42, 0.47, 0.52), vec3(0.78, 0.83, 0.90), snow) * mix(1.0, 0.72, rain), min(gloom * 1.2, 1.0)); }
 vec3 sky(vec3 rd) {
   float up = max(rd.y, 0.0);
   vec3 color = mix(vec3(0.62, 0.80, 1.0), vec3(0.13, 0.31, 0.72), pow(up, 0.55)) * 1.35;
@@ -317,6 +331,12 @@ vec3 sky(vec3 rd) {
     float cover = smoothstep(0.46, 0.74, fbm(q, 6)), lit = fbm(q + vec3(sun.xz * 0.16, 0), 5);
     color = mix(color, mix(vec3(1.9, 1.85, 1.8), vec3(0.85, 0.93, 1.08), smoothstep(0.35, 0.75, lit)), cover * smoothstep(0.015, 0.16, rd.y) * 0.92);
   }
+  if (gloom > 0.0) {
+    vec3 q = vec3(rd.xz / (up + 0.16) * 0.8, 6.0);
+    float thick = fbm(q + 0.8 * fbm(q * 1.7, 4), 6);
+    vec3 cloud = mix(haze() * 1.15, haze() * mix(1.3, 0.35, smoothstep(0.30, 0.68, thick)), smoothstep(0.0, 0.22, rd.y));
+    color = mix(color, cloud, smoothstep(0.0, 0.7, gloom));
+  }
   // ทิวเขาไกล
   float a = atan(rd.x, rd.z);
   for (int i = 0; i < 3; ++i) {
@@ -324,12 +344,14 @@ vec3 sky(vec3 rd) {
     if (rd.y < h) {
       vec3 rock = mix(vec3(0.24, 0.35, 0.42), vec3(0.17, 0.32, 0.18), k * 0.45);
       float ridge = fbm(vec3(a * 26.0, rd.y * 60.0, k), 4);
-      if (i == 0) rock = mix(rock, vec3(1.1), smoothstep(0.090, 0.13, rd.y + 0.05 * (ridge - 0.5)));
-      color = mix(vec3(0.60, 0.77, 0.97) * 1.15, rock * (0.7 + 0.9 * ridge), 0.42 + 0.18 * k);
+      if (i == 0) rock = mix(rock, vec3(1.1) * mix(1.0, 0.6, gloom), smoothstep(0.090, 0.13, rd.y + 0.05 * (ridge - 0.5)));
+      rock = mix(rock, vec3(0.85), snow * smoothstep(0.35, 0.6, ridge + 0.1));
+      color = mix(haze() * 1.15, rock * (0.7 + 0.9 * ridge) * mix(1.0, 0.65, gloom), (0.42 + 0.18 * k) * (1.0 - 0.55 * max(rain, snow)));
     }
   }
   return color;
 }
+float patch_of(vec3 p) { return fbm(vec3(p.xz * 2.6, 8.0), 4) + 0.35 * noise(vec3(p.xz * 23.0, 3.0)) - 0.12; }
 vec3 shade(vec3 p, vec3 n, vec3 rd, float m, float t) {
   vec3 base;
   float through = 0.0;
@@ -345,16 +367,27 @@ vec3 shade(vec3 p, vec3 n, vec3 rd, float m, float t) {
   } else if (m < 2.5) base = mix(vec3(0.38, 0.35, 0.31), vec3(0.56, 0.53, 0.47), fbm(p * 9.0, 5)) * (0.75 + 0.4 * noise(p * 160.0));
   else if (m < 3.5) base = vec3(0.17, 0.11, 0.07) * (0.5 + fbm(p * vec3(18, 3, 18), 4));
   else { base = mix(vec3(0.05, 0.14, 0.025), vec3(0.19, 0.31, 0.05), noise(p * 5.0)); through = 0.5; }
+  base *= mix(1.0, m < 2.5 ? 0.62 : 0.8, rain);
+  if (snow > 0.0) {
+    float cover = m < 1.5 ? smoothstep(0.15, 0.45, patch_of(p)) : m < 2.5 ? smoothstep(0.40, 0.62, patch_of(p)) : smoothstep(0.15, 0.65, n.y + 0.5 * (noise(p * 9.0) - 0.5));
+    base = mix(base, vec3(0.80, 0.84, 0.90), snow * cover * 0.95);
+    through *= 1.0 - 0.6 * cover;
+  }
   float ao = occlusion(p, n);
   float wrap = max((dot(n, sun) + through) / (1.0 + through), 0.0);
   vec3 light = sun_color * wrap * shadow(p + n * 0.02, sun, 30.0);
-  light += (mix(vec3(0.20, 0.24, 0.12), vec3(0.42, 0.62, 0.95), n.y * 0.5 + 0.5) * 0.95) * ao;
+  light += (mix(vec3(0.20, 0.24, 0.12), mix(vec3(0.42, 0.62, 0.95), haze() * 1.05, gloom), n.y * 0.5 + 0.5) * 0.95) * ao;
   vec3 color = base * light;
-  return mix(vec3(0.60, 0.77, 0.97) * 1.1, color, exp(-0.013 * t));
+  if (m > 1.5 && m < 2.5 && rain > 0.0) {  // ลานหินเปียก
+    vec3 r = reflect(rd, normalize(n + 0.05 * (vec3(noise(p * 30.0), 0.5, noise(p * 30.0 + 7.0)) - 0.5)));
+    color += rain * (0.06 + 0.94 * pow(1.0 - max(dot(-rd, n), 0.0), 5.0)) * sky(normalize(vec3(r.x, abs(r.y) + 0.02, r.z))) * smoothstep(0.35, 0.6, noise(p * 3.0) + 0.3) * ao;
+  }
+  return mix(haze() * 1.1, color, exp(-(0.013 + 0.022 * max(rain, snow)) * t));
 }
 )";
 
 constexpr char kSpace[] = R"(
+float entrance(vec3 ro, vec3 rd) { return 0.0; }
 const vec3 PLANET = vec3(-34.0, 13.0, -62.0);
 const float PLANET_R = 19.0;
 float craters(vec2 p, float scale) {
@@ -478,6 +511,7 @@ vec3 shade(vec3 p, vec3 n, vec3 rd, float m, float t) {
 )";
 
 constexpr char kCity[] = R"(
+float entrance(vec3 ro, vec3 rd) { return 0.0; }
 const float BLOCK = 5.2;
 vec3 neon(float id) {
   id = fract(id * 7.31);
@@ -524,6 +558,7 @@ vec2 map(vec3 p) {
 }
 vec3 sky(vec3 rd) {
   vec3 color = mix(vec3(0.34, 0.085, 0.30), vec3(0.012, 0.014, 0.055), smoothstep(-0.02, 0.55, rd.y));
+  color = mix(color, vec3(0.20, 0.12, 0.22), 0.6 * gloom);
   color += vec3(0.25, 0.10, 0.32) * pow(fbm(vec3(rd.xz / (abs(rd.y) + 0.25) * 1.6, 1.0), 5), 2.0) * smoothstep(0.0, 0.25, rd.y);
   return color;
 }
@@ -581,14 +616,17 @@ vec3 plain(vec3 p, vec3 n, float m) {
     vec2 f = abs(fract(q) - 0.5);
     base *= 0.6 + 0.4 * smoothstep(0.5, 0.45, f.x) * smoothstep(0.5, 0.42, f.y) + 0.3 * (hash2(floor(q)) - 0.5);
   }
+  if (snow > 0.0 && n.y > 0.4 && m < 7.5)
+    base = mix(base, vec3(0.72, 0.75, 0.82), snow * (m < 1.5 ? smoothstep(0.30, 0.55, fbm(vec3(p.xz * 1.7, 4.0), 4) + 0.10 * abs(p.x)) : 0.95));
   return base * (local_light(p, n) + vec3(0.075, 0.05, 0.13)) * occlusion(p, n) + emission(p, m, n);
 }
-vec3 fog(vec3 color, float t, float y) { return mix(vec3(0.20, 0.06, 0.21), color, exp(-0.019 * t)); }
+vec3 fog(vec3 color, float t, float y) { return mix(mix(vec3(0.20, 0.06, 0.21), vec3(0.21, 0.13, 0.22), gloom), color, exp(-(0.019 + 0.018 * max(rain, snow)) * t)); }
 vec3 shade(vec3 p, vec3 n, vec3 rd, float m, float t) {
   vec3 color = plain(p, n, m);
   if (m < 2.5) {
     // พื้นเปียกสะท้อนแสงป้าย
-    float wet = m < 1.5 ? smoothstep(0.30, 0.58, fbm(vec3(p.xz * 0.75, 2.0), 4)) : 0.35;
+    float wet = m < 1.5 ? smoothstep(0.30, 0.58, fbm(vec3(p.xz * 0.75, 2.0), 4) + 0.35 * rain) : 0.35 + 0.4 * rain;
+    wet *= 1.0 - 0.75 * snow;
     float rough = mix(0.11, 0.008, wet);
     vec3 offset = vec3(hash1(seed + 2.0) - 0.5, 0, hash1(seed + 3.0) - 0.5) * 2.0 * rough + vec3(noise(p * 25.0) - 0.5, 0, noise(p * 25.0 + 7.0) - 0.5) * 0.03;
     vec3 r = reflect(rd, normalize(n + offset));
@@ -603,23 +641,23 @@ vec3 shade(vec3 p, vec3 n, vec3 rd, float m, float t) {
 }
 )";
 
-struct SceneStyle {
-  const wchar_t* name;
-  const char* shader;
-  SceneLight light;
-};
-
-const std::array<SceneStyle, 4>& styles() {
-  static const std::array<SceneStyle, 4> all = {{
+const std::vector<SceneStyle>& styles() {
+  static const std::vector<SceneStyle> all = {
       {L"ในห้อง", kRoom,
-       {Eigen::Vector3f(0.80f, 0.31f, 0.52f).normalized(), {3.9f, 3.35f, 2.65f}, Eigen::Vector3f(-0.75f, 0.45f, -0.75f).normalized(), {1.5f, 0.85f, 0.42f}, 0.92f}},
+       {Eigen::Vector3f(0.80f, 0.31f, 0.52f).normalized(), {3.9f, 3.35f, 2.65f}, Eigen::Vector3f(-0.75f, 0.45f, -0.75f).normalized(), {1.5f, 0.85f, 0.42f}, 0.92f},
+       {.wind = 0.40f, .lightning = 0.35f, .window = true}, 0.80f},
       {L"กลางแจ้ง", kOutdoor,
-       {Eigen::Vector3f(-0.55f, 0.62f, 0.56f).normalized(), {4.3f, 3.75f, 2.95f}, Eigen::Vector3f(0.70f, 0.50f, -0.70f).normalized(), {0.55f, 0.75f, 1.05f}, 0.72f}},
+       {Eigen::Vector3f(-0.55f, 0.62f, 0.56f).normalized(), {4.3f, 3.75f, 2.95f}, Eigen::Vector3f(0.70f, 0.50f, -0.70f).normalized(), {0.55f, 0.75f, 1.05f}, 0.72f},
+       {.wind = 1, .rain = 1, .snow = 1, .lightning = 1, .foliage = true}, 0.90f},
       {L"อวกาศ", kSpace,
-       {Eigen::Vector3f(0.66f, 0.42f, 0.62f).normalized(), {4.4f, 4.2f, 3.9f}, Eigen::Vector3f(-0.70f, 0.35f, -0.62f).normalized(), {0.50f, 1.15f, 2.4f}, 0.95f}},
+       {Eigen::Vector3f(0.66f, 0.42f, 0.62f).normalized(), {4.4f, 4.2f, 3.9f}, Eigen::Vector3f(-0.70f, 0.35f, -0.62f).normalized(), {0.50f, 1.15f, 2.4f}, 0.95f},
+       {.weightless = true}, 0},
       {L"เมืองกลางคืน", kCity,
-       {Eigen::Vector3f(-0.62f, 0.45f, 0.64f).normalized(), {2.1f, 1.45f, 1.35f}, Eigen::Vector3f(0.80f, 0.25f, -0.55f).normalized(), {0.30f, 1.7f, 2.6f}, 1.15f}},
-  }};
+       {Eigen::Vector3f(-0.62f, 0.45f, 0.64f).normalized(), {2.1f, 1.45f, 1.35f}, Eigen::Vector3f(0.80f, 0.25f, -0.55f).normalized(), {0.30f, 1.7f, 2.6f}, 1.15f},
+       {.wind = 0.9f, .rain = 1, .snow = 1, .lightning = 1}, 0.15f},
+      future_scene(), dinosaur_scene(), roman_scene(), egypt_scene(), underwater_scene(),
+      castle_scene(), japan_scene(), crystal_scene(), volcano_scene(), thai_scene(),
+  };
   return all;
 }
 
@@ -629,7 +667,17 @@ void set(const GpuProgram& program, const char* name, const Eigen::Vector3f& val
 
 }  // namespace
 
-SceneRenderer::SceneRenderer() : programs_(styles().size()), environments_(styles().size()) {
+SceneView::SceneView(cv::Size size)
+    : image_(GL_RGBA16F, size, 7),
+      preview_(GL_RGBA16F, cv::Size((size.width + kPreviewScale - 1) / kPreviewScale, (size.height + kPreviewScale - 1) / kPreviewScale), 1),
+      target_({&image_}),
+      preview_target_({&preview_}),
+      rows_(std::max(1, size.height / 20)) {
+  glCreateQueries(GL_TIME_ELAPSED, 1, &timer_);
+  glTextureParameteri(image_.id(), GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+}
+
+SceneRenderer::SceneRenderer() : programs_(styles().size()) {
   glCreateVertexArrays(1, &empty_array_);
 }
 
@@ -639,28 +687,62 @@ std::size_t SceneRenderer::count() { return styles().size(); }
 
 std::wstring SceneRenderer::name(std::size_t index) { return styles().at(index).name; }
 
-const SceneLight& SceneRenderer::light() const { return styles()[index_].light; }
+bool SceneRenderer::has_weather(std::size_t index) { return styles().at(index).air.wind > 0; }
 
-void SceneRenderer::select(std::size_t index) {
-  index_ = index;
-  bands_ = -1;
-  if (programs_.at(index)) return;
-  programs_[index] = std::make_unique<GpuProgram>(kVertex, (std::string(kCommon) + styles()[index].shader).c_str());
-  render_environment();
+SceneLight SceneRenderer::light() const {
+  const SceneStyle& style = styles()[scene_];
+  const float lost = style.daylight * std::min(1.0f, 1.25f * weather(weather_).gloom);
+  SceneLight light = style.light;
+  light.key_color = (light.key_color * (1 - lost) + Eigen::Vector3f(0.75f, 0.85f, 1.0f) * 0.9f * lost).eval();
+  light.rim_color *= 1 - 0.5f * lost;
+  light.exposure *= 1 + 0.35f * lost;
+  return light;
+}
+
+Air SceneRenderer::air() const {
+  Air air = styles()[scene_].air;
+  const Weather& now = weather(weather_);
+  air.wind *= now.wind;
+  air.rain *= now.rain;
+  air.snow *= now.snow;
+  if (!now.lightning) air.lightning = 0;
+  if (air.window) air.outside = {now.rain, now.snow};
+  return air;
+}
+
+std::shared_ptr<const GpuProgram> SceneRenderer::compile(std::size_t index) {
+  return std::make_shared<const GpuProgram>(kVertex, (std::string(kCommon) + styles().at(index).shader).c_str());
+}
+
+void SceneRenderer::select(std::size_t scene, std::size_t weather) {
+  scene_ = scene;
+  weather_ = weather;
+  if (!ready(scene)) add(scene, compile(scene));
+  if (!environments_.contains({scene, weather})) render_environment();
+}
+
+void SceneRenderer::use(const GpuProgram& program, const Eigen::Vector3f& eye) const {
+  const SceneLight now = light();
+  program.use();
+  set(program, "eye", eye);
+  set(program, "sun", now.key_direction);
+  set(program, "sun_color", now.key_color);
+  const Weather& outside = weather(weather_);
+  glUniform1f(program.at("gloom"), outside.gloom);
+  glUniform1f(program.at("rain"), outside.rain);
+  glUniform1f(program.at("snow"), outside.snow);
 }
 
 void SceneRenderer::render_environment() {
   constexpr int kPasses = 6;
-  const GpuProgram& program = *programs_[index_];
-  environments_[index_] = std::make_unique<GpuTexture>(GL_RGBA16F, kEnvironmentSize, 9);
-  const GpuTexture& environment = *environments_[index_];
+  const GpuProgram& program = *programs_[scene_];
+  std::unique_ptr<GpuTexture>& kept = environments_[{scene_, weather_}];
+  kept = std::make_unique<GpuTexture>(GL_RGBA16F, kEnvironmentSize, 9);
+  const GpuTexture& environment = *kept;
   glTextureParameteri(environment.id(), GL_TEXTURE_WRAP_S, GL_REPEAT);
   glTextureParameteri(environment.id(), GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
   const GpuTarget target({&environment});
-  program.use();
-  set(program, "eye", {0, 0.25f, 0});
-  set(program, "sun", light().key_direction);
-  set(program, "sun_color", light().key_color);
+  use(program, {0, 0.25f, 0});
   glUniform2f(program.at("pixel"), 1.0f / kEnvironmentSize.width, 1.0f / kEnvironmentSize.height);
   glUniform1i(program.at("panorama"), 1);
   target.bind();
@@ -676,59 +758,75 @@ void SceneRenderer::render_environment() {
   glGenerateTextureMipmap(environment.id());
 }
 
-void SceneRenderer::render_preview(const GpuProgram& program, cv::Size size) {
-  const cv::Size small = preview_->size();
+void SceneRenderer::render_preview(const GpuProgram& program, SceneView& view) {
+  const cv::Size small = view.preview_.size(), size = view.image_.size();
   glUniform2f(program.at("pixel"), 1.0f / static_cast<float>(small.width), 1.0f / static_cast<float>(small.height));
   glUniform1i(program.at("sample_index"), 0);
-  preview_target_->bind();
+  view.preview_target_.bind();
   glDrawArrays(GL_TRIANGLES, 0, 3);
-  glBlitNamedFramebuffer(preview_target_->id(), background_target_->id(), 0, 0, small.width, small.height, 0, 0, size.width, size.height,
+  glBlitNamedFramebuffer(view.preview_target_.id(), view.target_.id(), 0, 0, small.width, small.height, 0, 0, size.width, size.height,
                          GL_COLOR_BUFFER_BIT, GL_LINEAR);
 }
 
-void SceneRenderer::render(const Eigen::Matrix4f& clip, const Eigen::Vector3f& eye, cv::Size size) {
-  if (!background_ || background_->size() != size) {
-    background_target_.reset();
-    preview_target_.reset();
-    background_ = std::make_unique<GpuTexture>(GL_RGBA16F, size, 7);
-    glTextureParameteri(background_->id(), GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-    background_target_ = std::make_unique<GpuTarget>(std::vector<const GpuTexture*>{background_.get()});
-    preview_ = std::make_unique<GpuTexture>(
-        GL_RGBA16F, cv::Size((size.width + kPreviewScale - 1) / kPreviewScale, (size.height + kPreviewScale - 1) / kPreviewScale), 1);
-    preview_target_ = std::make_unique<GpuTarget>(std::vector<const GpuTexture*>{preview_.get()});
-    bands_ = -1;
-  }
-  if (!clip.isApprox(clip_, 1e-6f)) bands_ = -1;
-  clip_ = clip;
-  if (bands_ >= kMaxSamples * kBands) return;
+// ขยายหรือย่อแถบให้ใช้เวลาใกล้ kFrameBudget โดยไม่รอผลจับเวลาที่ยังไม่มา
+void SceneRenderer::pace(SceneView& view) {
+  if (!view.timing_) return;
+  GLint ready = GL_FALSE;
+  glGetQueryObjectiv(view.timer_, GL_QUERY_RESULT_AVAILABLE, &ready);
+  if (!ready) return;
+  GLuint64 nanoseconds = 0;
+  glGetQueryObjectui64v(view.timer_, GL_QUERY_RESULT, &nanoseconds);
+  view.timing_ = false;
+  const double change = std::clamp(kFrameBudget * 1e6 / static_cast<double>(std::max<GLuint64>(nanoseconds, 1)), 0.25, 1.4);
+  const int height = view.image_.size().height;
+  view.rows_ = std::clamp(cvRound(change * view.rows_), std::max(1, height / 100), std::max(1, height / 4));
+}
 
-  const GpuProgram& program = *programs_.at(index_);
+void SceneRenderer::render(SceneView& view, const Eigen::Matrix4f& clip, const Eigen::Vector3f& eye) {
+  if (view.scene_ != scene_ || view.weather_ != weather_ || !clip.isApprox(view.clip_, 1e-6f)) {
+    view.samples_ = -1;
+    view.row_ = 0;
+  }
+  view.scene_ = scene_;
+  view.weather_ = weather_;
+  view.clip_ = clip;
+  if (view.samples_ >= kMaxSamples) return;
+
+  const cv::Size size = view.image_.size();
+  const GpuProgram& program = *programs_.at(scene_);
   const Eigen::Matrix4f unproject = clip.inverse();
-  program.use();
+  use(program, eye);
   glUniformMatrix4fv(program.at("unproject"), 1, GL_FALSE, unproject.data());
-  set(program, "eye", eye);
-  set(program, "sun", light().key_direction);
-  set(program, "sun_color", light().key_color);
   glUniform1i(program.at("panorama"), 0);
   glBindVertexArray(empty_array_);
   glDisable(GL_DEPTH_TEST);
-  if (bands_ < 0) {
-    render_preview(program, size);
+  if (view.samples_ < 0) {
+    render_preview(program, view);
+    view.samples_ = 0;
   } else {
+    pace(view);
     glUniform2f(program.at("pixel"), 1.0f / static_cast<float>(size.width), 1.0f / static_cast<float>(size.height));
-    glUniform1i(program.at("sample_index"), bands_ / kBands);
-    background_target_->bind();
-    const int band = bands_ % kBands, top = size.height * band / kBands;
+    glUniform1i(program.at("sample_index"), view.samples_);
+    view.target_.bind();
+    const int rows = std::min(view.rows_, size.height - view.row_);
     glEnable(GL_SCISSOR_TEST);
-    glScissor(0, top, size.width, size.height * (band + 1) / kBands - top);
+    glScissor(0, view.row_, size.width, rows);
     glEnable(GL_BLEND);
     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+    const bool time = !view.timing_ && rows == view.rows_;
+    if (time) glBeginQuery(GL_TIME_ELAPSED, view.timer_);
     glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (time) glEndQuery(GL_TIME_ELAPSED);
+    view.timing_ |= time;
     glDisable(GL_BLEND);
     glDisable(GL_SCISSOR_TEST);
+    view.row_ += rows;
+    if (view.row_ == size.height) {
+      view.row_ = 0;
+      ++view.samples_;
+    }
   }
-  glGenerateTextureMipmap(background_->id());
-  ++bands_;
+  glGenerateTextureMipmap(view.image_.id());
 }
 
 }  // namespace cloneface

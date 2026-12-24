@@ -11,11 +11,11 @@ namespace cloneface {
 namespace {
 
 // ขนาดทั้งหมดเป็นพิกเซลที่จอ 100% ระยะห่างเป็นเท่าของ 8
-constexpr float kMargin = 16, kWidth = 300, kHeight = 641, kPad = 16, kGap = 8;
+constexpr float kMargin = 16, kWidth = 300, kHeight = 817, kPad = 16, kGap = 8;
 constexpr float kInner = kWidth - 2 * kPad;
 constexpr float kRowsTop = 56, kRow = 36, kLabel = 64, kArrow = 32;
-constexpr float kZoomTop = 284, kActionTop = 328, kPreviewTop = 380, kPreviewHeight = 151;
-constexpr float kStatusTop = 539, kStatusHeight = 24, kHintTop = 571, kHintHeight = 18;
+constexpr float kZoomTop = 416, kActionTop = 460, kSendTop = 504, kPreviewTop = 556, kPreviewHeight = 151;
+constexpr float kStatusTop = 715, kStatusHeight = 24, kHintTop = 747, kHintHeight = 18;
 
 const cv::Vec4f kCard(0.055f, 0.060f, 0.085f, 0.82f);  // RGBA
 const cv::Vec4f kIdle(1, 1, 1, 0.08f), kHover(1, 1, 1, 0.18f), kRowBack(1, 1, 1, 0.05f);
@@ -193,6 +193,7 @@ void Panel::layout(cv::Size window, float dpi_scale) {
   }
   widgets_.push_back({{Kind::kCalibrate, 0}, place(kPad, kActionTop, half, kRow)});
   widgets_.push_back({{Kind::kRandom, 0}, place(kPad + half + kGap, kActionTop, half, kRow)});
+  widgets_.push_back({{Kind::kSend, 0}, place(kPad, kSendTop, kInner, kRow)});
 }
 
 Control Panel::hit(cv::Point2f at) const {
@@ -232,7 +233,7 @@ void Panel::compose(const PanelContent& content) {
   Ink ink(cv::Size(cvRound(card.width), cvRound(card.height)), scale_);
   const auto local = [&](float x, float y, float width, float height) { return place(x, y, width, height) - card.tl(); };
   ink.text(L"ตัวละครของฉัน", Style::kTitle, local(kPad, kPad, kInner, 32), false, kText);
-  const std::array<const wchar_t*, kPanelRows> labels = {L"หน้าตา", L"ทรงผม", L"สีผม", L"เสื้อผ้า", L"ฉาก"};
+  const std::array<const wchar_t*, kPanelRows> labels = {L"หน้าตา", L"ทรงผม", L"สีผม", L"เสื้อผ้า", L"แว่นตา", L"ฉาก", L"อากาศ", L"สัตว์"};
   for (std::size_t i = 0; i < kPanelRows; ++i) {
     const float top = kRowsTop + static_cast<float>(i) * (kRow + kGap);
     const float value_left = kPad + kLabel + kGap + kArrow;
@@ -248,6 +249,7 @@ void Panel::compose(const PanelContent& content) {
       case Control::Kind::kZoom: ink.text(zooms[static_cast<std::size_t>(widget.control.index)], Style::kStrong, area, true, kText); break;
       case Control::Kind::kCalibrate: ink.text(L"ตั้งหน้านิ่งใหม่", Style::kStrong, area, true, kText); break;
       case Control::Kind::kRandom: ink.text(L"สุ่มตัวละคร", Style::kStrong, area, true, kText); break;
+      case Control::Kind::kSend: ink.text(content.sending ? L"กำลังส่งภาพ · กดเพื่อหยุด" : L"ส่งภาพเข้า Zoom", Style::kStrong, area, true, kText); break;
       case Control::Kind::kNone: break;
     }
   }
@@ -255,8 +257,8 @@ void Panel::compose(const PanelContent& content) {
   const cv::Rect2f status = local(kPad, kStatusTop, kInner, kStatusHeight);
   ink.dot({status.x + 5 * scale_, status.y + status.height / 2}, 4 * scale_, signal_color(content.signal));
   ink.text(content.status, Style::kSmall, local(kPad + 16, kStatusTop, kInner - 16, kStatusHeight), false, kText);
-  const std::array<const wchar_t*, 3> hints = {L"ลากเพื่อหมุน · ล้อเมาส์ซูม · ดับเบิลคลิกคืนมุม",
-                                               L"ปุ่ม 1–5 เปลี่ยนแบบ · Z ซูม · Tab ซ่อนแผง",
+  const std::array<const wchar_t*, 3> hints = {content.sending ? L"ใน Zoom เลือกกล้องชื่อ OBS Virtual Camera" : L"ลากเพื่อหมุน · ล้อเมาส์ซูม · ดับเบิลคลิกคืนมุม",
+                                               L"1–8 เปลี่ยนแบบ · Z ซูม · V ส่งภาพ · Tab ซ่อนแผง",
                                                L"Space จำหน้านิ่ง · F11 เต็มจอ · Esc ออก"};
   for (std::size_t i = 0; i < hints.size(); ++i) {
     const float top = kHintTop + static_cast<float>(i) * kHintHeight;
@@ -294,10 +296,11 @@ void Panel::paint(const GpuTexture& texture, const cv::Rect2f& area, float radiu
   glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
 }
 
-void Panel::draw_buttons(int zoom, Control hover, Control pressed) const {
+void Panel::draw_buttons(const PanelContent& content, Control hover, Control pressed) const {
   for (const Widget& widget : widgets_) {
     const bool arrow = widget.control.kind == Control::Kind::kPrevious || widget.control.kind == Control::Kind::kNext;
-    const bool chosen = widget.control.kind == Control::Kind::kZoom && widget.control.index == zoom;
+    const bool chosen = (widget.control.kind == Control::Kind::kZoom && widget.control.index == content.zoom) ||
+                        (widget.control.kind == Control::Kind::kSend && content.sending);
     const bool over = widget.control == hover, down = over && widget.control == pressed;
     if (arrow && !over) continue;  // ลูกศรมีพื้นเฉพาะตอนชี้หรือกด
     const cv::Vec4f color = down ? kAccentPressed : chosen ? (over ? kAccentHover : kAccent) : over ? kHover : kIdle;
@@ -314,7 +317,7 @@ void Panel::draw(const PanelContent& content, Control hover, Control pressed) {
     const float top = kRowsTop + static_cast<float>(i) * (kRow + kGap);
     fill(place(kPad + kLabel + kGap, top, kInner - kLabel - kGap, kRow), 8 * scale_, kRowBack);
   }
-  draw_buttons(content.zoom, hover, pressed);
+  draw_buttons(content, hover, pressed);
   const cv::Rect2f preview = place(kPad, kPreviewTop, kInner, kPreviewHeight);
   fill(preview, 8 * scale_, kRowBack);
   if (has_preview_) paint(*preview_, preview, 8 * scale_);

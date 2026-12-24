@@ -95,7 +95,7 @@ void add_normal_offsets(ModelPart& part) {
 
 }  // namespace
 
-Face load_photo_face(const std::filesystem::path& glb, const std::wstring& name) {
+Face load_photo_face(const std::filesystem::path& glb) {
   tinygltf::Model gltf;
   tinygltf::TinyGLTF loader;
   std::string error, warning;
@@ -104,7 +104,6 @@ Face load_photo_face(const std::filesystem::path& glb, const std::wstring& name)
   }
   const tinygltf::Mesh& mesh = gltf.meshes.at(0);
   Face result;
-  result.name = name;
   const tinygltf::Value& names = mesh.extras.Get("targetNames");
   for (std::size_t i = 0; i < names.ArrayLen(); ++i) {
     result.expression_names.push_back(names.Get(static_cast<int>(i)).Get<std::string>());

@@ -19,20 +19,25 @@ class Gpu {
   Gpu();  // มองไม่เห็น สำหรับงานคำนวณ
   // หน้าต่างจริงที่ปรับขนาดได้ title เป็น UTF-8 position คือมุมซ้ายบนของพื้นที่วาด
   Gpu(const std::string& title, cv::Size size, cv::Point position);
+  // context ซ่อนสำหรับ thread อื่น ใช้ buffer และ texture ร่วมกับ shared สร้างบน thread หลัก แล้วให้ thread นั้นเรียก use()
+  explicit Gpu(const Gpu& shared);
   ~Gpu();
-  Gpu(const Gpu&) = delete;
   Gpu& operator=(const Gpu&) = delete;
 
   std::string name() const;
   // โยน exception ถ้าคำสั่งก่อนหน้านี้ผิดพลาด เช่น หน่วยความจำการ์ดจอไม่พอ
   void check(const std::string& stage) const;
   GLFWwindow* window() const { return window_; }
+  // ให้ thread ที่เรียกใช้ context นี้ หรือคืนก่อน thread จบ
+  void use() const;
+  static void release();
 
  private:
   // สร้างหน้าต่างและ context ตาม window hint ที่ตั้งไว้ก่อนเรียก
   void open(cv::Size size, const char* title);
 
   GLFWwindow* window_ = nullptr;
+  bool shares_ = false;
 };
 
 class GpuTexture {

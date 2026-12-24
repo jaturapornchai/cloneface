@@ -12,8 +12,6 @@ namespace cloneface {
 namespace {
 
 constexpr int kVertexFloats = 5;  // x, y, z, u, v
-// กล้องสมมติของ MediaPipe: มุมรับภาพแนวตั้ง 63 องศา ระนาบใกล้ 1 ซม.
-constexpr float kVerticalFov = 63.0f * std::numbers::pi_v<float> / 180;
 
 // ตัวอ่าน protobuf เท่าที่ไฟล์นี้ใช้: varint, 32 bit และข้อความย่อย
 class ProtoReader {

@@ -1,9 +1,10 @@
 // ตัวละครในเกมที่ขยับสีหน้าตามกล้อง เหมือนมองกระจก
-// ใช้: live_face [--still | --video ไฟล์หรือโฟลเดอร์รูป] [--check ภาพ.png [วินาที]]
+// ใช้: live_face [--still | --video ไฟล์หรือโฟลเดอร์รูป] [--send] [--check ภาพ.png [วินาที]]
 //   --still  ไม่ใช้กล้อง
 //   --video  ใช้วิดีโอหรือโฟลเดอร์รูปแทนกล้อง
+//   --send   ส่งภาพตัวละครเป็นกล้องให้โปรแกรมประชุมตั้งแต่เปิด
 //   --check  เปิดหน้าต่างจริง วัดความเร็ว บันทึกภาพหน้าต่าง (ไม่มีภาพจากกล้อง) แล้วปิด
-// ภาพจากกล้องอยู่ในหน่วยความจำเท่านั้น ไม่บันทึกลงดิสก์และไม่ส่งออกไปไหน
+// ภาพจากกล้องอยู่ในหน่วยความจำเท่านั้น ไม่บันทึกลงดิสก์และไม่ส่งออกไปไหน ที่ส่งให้โปรแกรมประชุมมีเฉพาะภาพตัวละคร
 #include <windows.h>
 
 #include <glad/glad.h>
@@ -21,7 +22,9 @@
 #include <exception>
 #include <filesystem>
 #include <format>
+#include <future>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -38,10 +41,18 @@
 
 #include "capture/cameras.h"
 #include "core/paths.h"
+#include "live_face/arms.h"
 #include "live_face/face_tracker.h"
+#include "live_face/glasses.h"
+#include "live_face/glasses_detector.h"
+#include "live_face/hair.h"
+#include "live_face/hand_tracker.h"
+#include "live_face/outfit.h"
 #include "live_face/panel.h"
 #include "live_face/performer.h"
 #include "live_face/stage.h"
+#include "live_face/virtual_camera.h"
+#include "live_face/weather.h"
 
 // โปรแกรมแบบหน้าต่าง ดับเบิลคลิกแล้วไม่มีจอดำ
 #pragma comment(linker, "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup")
@@ -53,7 +64,8 @@ namespace fs = std::filesystem;
 
 constexpr char kTitle[] = "ตัวละครของฉัน";
 const cv::Size kWindowSize(1600, 950);  // ที่จอ 100%
-const cv::Size kCameraSize(1280, 720);  // พอสำหรับจับหน้า และได้ 30 ภาพ/วินาที
+const cv::Size kCameraSize(1280, 720);  // พอสำหรับจับหน้า และกล้องส่งได้ถี่
+constexpr int kCameraRate = 60;  // กล้องที่ทำไม่ได้จะใช้ค่าใกล้ที่สุดของมัน
 constexpr int kPreviewWidth = 640;
 constexpr std::size_t kPointStep = 5;  // วาดจุดบนหน้าเว้นช่วง ไม่ให้บังหน้า
 constexpr float kPi = 3.14159265f;
@@ -64,7 +76,7 @@ double now_seconds() { return std::chrono::duration<double>(std::chrono::steady_
 
 struct Arguments {
   std::string video;
-  bool still = false;
+  bool still = false, send = false;
   std::string check;  // ไฟล์ภาพของโหมดตรวจ ว่างคือใช้งานปกติ
   double seconds = 6;
 };
@@ -75,13 +87,15 @@ Arguments parse(int argc, char** argv) {
     const std::string name = argv[i];
     if (name == "--still") {
       result.still = true;
+    } else if (name == "--send") {
+      result.send = true;
     } else if (name == "--video" && i + 1 < argc) {
       result.video = argv[++i];
     } else if (name == "--check" && i + 1 < argc) {
       result.check = argv[++i];
       if (i + 1 < argc && argv[i + 1][0] != '-') result.seconds = std::stod(argv[++i]);
     } else {
-      throw std::invalid_argument("ใช้: live_face [--still | --video ไฟล์] [--check ภาพ.png [วินาที]]");
+      throw std::invalid_argument("ใช้: live_face [--still | --video ไฟล์] [--send] [--check ภาพ.png [วินาที]]");
     }
   }
   return result;
@@ -132,7 +146,7 @@ class Source {
     capture_.open(usb == cameras.end() ? 0 : static_cast<int>(usb - cameras.begin()), cv::CAP_MSMF);
     capture_.set(cv::CAP_PROP_FRAME_WIDTH, kCameraSize.width);
     capture_.set(cv::CAP_PROP_FRAME_HEIGHT, kCameraSize.height);
-    capture_.set(cv::CAP_PROP_FPS, 30);
+    capture_.set(cv::CAP_PROP_FPS, kCameraRate);
   }
 
   // ไฟล์อ่านได้เร็วเกินจริง จึงหน่วงให้เท่ากล้อง
@@ -153,6 +167,8 @@ class Source {
 // ผลจากภาพหนึ่งภาพ
 struct Sighting {
   std::optional<FaceObservation> face;
+  std::vector<HandObservation> hands;
+  std::optional<float> glasses;  // หลักฐานว่าใส่แว่น ว่างเมื่อตัดสินไม่ได้
   cv::Mat preview;  // ว่างเมื่อกล้องไม่ส่งภาพ
   std::vector<cv::Point2f> points;  // จุดบน preview
   cv::Size size;                    // ขนาดภาพจริง
@@ -160,11 +176,12 @@ struct Sighting {
   double track_ms = 0;
 };
 
-// เปิดกล้องและจับหน้าบน thread แยก หน้าต่างจึงไม่ต้องรอกล้อง
+// เปิดกล้อง จับหน้าและมือบน thread แยก หน้าต่างจึงไม่ต้องรอกล้อง
 class CameraFeed {
  public:
-  CameraFeed(std::string model, std::string video)
-      : thread_([this, model = std::move(model), video = std::move(video)](std::stop_token stop) { run(stop, model, video); }) {}
+  // models คือโฟลเดอร์ของโมเดล MediaPipe
+  CameraFeed(fs::path models, std::string video)
+      : thread_([this, models = std::move(models), video = std::move(video)](std::stop_token stop) { run(stop, models, video); }) {}
 
   std::vector<Sighting> take() {
     const std::scoped_lock lock(mutex_);
@@ -179,8 +196,13 @@ class CameraFeed {
   }
 
  private:
-  void run(std::stop_token stop, const std::string& model, const std::string& video) try {
-    FaceTracker tracker(model);
+  struct Trackers {
+    FaceTracker face;
+    HandTracker hands;
+  };
+
+  void run(std::stop_token stop, const fs::path& models, const std::string& video) try {
+    Trackers trackers{FaceTracker((models / "face_landmarker.task").string()), HandTracker((models / "hand_landmarker.task").string())};
     Source source(video);
     cv::Mat frame;
     while (!stop.stop_requested()) {
@@ -192,9 +214,10 @@ class CameraFeed {
       Sighting sighting;
       sighting.seconds = now_seconds();
       if (received) {
-        look(tracker, frame, sighting);
+        look(trackers, frame, sighting);
       } else {
-        tracker.reset();
+        trackers.face.reset();
+        trackers.hands.reset();
       }
       push(std::move(sighting));
       for (int i = 0; !received && i < 10 && !stop.stop_requested(); ++i) Sleep(100);
@@ -204,17 +227,23 @@ class CameraFeed {
     failure_ = std::current_exception();
   }
 
-  static void look(FaceTracker& tracker, const cv::Mat& frame, Sighting& sighting) {
+  static void look(Trackers& trackers, const cv::Mat& frame, Sighting& sighting) {
     const double before = now_seconds();
-    sighting.face = tracker.track(frame);
+    auto hands = std::async(std::launch::async, [&] { return trackers.hands.track(frame); });
+    sighting.face = trackers.face.track(frame);
+    sighting.hands = hands.get();
+    if (sighting.face) sighting.glasses = glasses_evidence(frame, *sighting.face);
     sighting.track_ms = 1000 * (now_seconds() - before);
     sighting.size = frame.size();
     const double scale = std::min(1.0, static_cast<double>(kPreviewWidth) / frame.cols);
     cv::resize(frame, sighting.preview, {}, scale, scale, cv::INTER_AREA);
+    const auto mark = [&](float x, float y) { sighting.points.emplace_back(static_cast<float>(x * scale), static_cast<float>(y * scale)); };
+    for (const HandObservation& hand : sighting.hands) {
+      for (const cv::Point2f& p : hand.points) mark(p.x, p.y);
+    }
     if (!sighting.face) return;
     for (std::size_t i = 0; i < sighting.face->points.size(); i += kPointStep) {
-      const cv::Point3f& p = sighting.face->points[i];
-      sighting.points.emplace_back(static_cast<float>(p.x * scale), static_cast<float>(p.y * scale));
+      mark(sighting.face->points[i].x, sighting.face->points[i].y);
     }
   }
 
@@ -230,37 +259,42 @@ class CameraFeed {
   std::jthread thread_;  // อยู่ท้ายสุด จึงหยุดก่อนของที่มันใช้ถูกทำลาย
 };
 
-// ---------- หน้า ผม เสื้อผ้า ----------
+// ---------- หน้า ผม เสื้อผ้า แว่น ฉาก สัตว์ ----------
 
 struct Choice {
   std::size_t face = 0, hair = 0, outfit = 0;
+  std::size_t glasses = 0;  // 0 คือไม่ใส่ นอกนั้นคือแบบที่ลบหนึ่ง
   bool operator==(const Choice&) const = default;
 };
 
 struct Look {
   std::shared_ptr<const Face> face;
-  std::shared_ptr<const Hair> hair;
-  std::shared_ptr<const Outfit> outfit;
+  std::shared_ptr<const GpuModel> head, hair, outfit, glasses;  // glasses ว่างเมื่อไม่ใส่
 };
 
-// สร้างบน thread แยก เก็บที่สร้างแล้ว และสร้างที่เหลือรอไว้ การสลับจึงไม่ทำให้ภาพสะดุด
+// สร้างบน thread แยกจนอยู่บนการ์ดจอพร้อมวาด การสลับจึงไม่ทำให้ภาพสะดุด
+// ของตัวละครเก็บเฉพาะชุดที่น่าจะเลือกต่อไป ส่วนฉากและสัตว์เก็บครบทุกแบบ
 class Wardrobe {
  public:
-  explicit Wardrobe(const fs::path& root)
+  Wardrobe(const fs::path& root, const Gpu& gpu)
       : root_(root),
         photo_(root / "head" / "head.glb"),
-        faces_(FaceBuilder::count() + (fs::exists(photo_) ? 1 : 0)),
-        hairs_(faces_.size() * hair_count()),
-        outfits_(outfit_count()),
+        has_photo_(fs::exists(photo_)),
+        gpu_(gpu),
         thread_([this](std::stop_token stop) { run(stop); }) {}
 
-  std::size_t faces() const { return faces_.size(); }
+  std::size_t faces() const { return FaceBuilder::count() + (has_photo_ ? 1 : 0); }
+  static std::wstring face_name(std::size_t index) {
+    return index < FaceBuilder::count() ? FaceBuilder::name(index) : L"จากรูปของฉัน";
+  }
 
-  // ให้สร้างชุดนี้ก่อน
-  void want(const Choice& choice) {
+  // ชุดแรกคือที่เลือกอยู่ ที่เหลือสร้างรอไว้ตามลำดับ ของที่ไม่อยู่ในรายการจะถูกทิ้ง scene คือฉากที่เลือกอยู่
+  void want(std::vector<Choice> choices, std::size_t scene, bool critters) {
     {
       const std::scoped_lock lock(mutex_);
-      wanted_ = choice;
+      wanted_ = std::move(choices);
+      wanted_scene_ = scene;
+      want_critters_ = critters;
     }
     SetThreadPriority(thread_.native_handle(), THREAD_PRIORITY_NORMAL);
     changed_.notify_one();
@@ -268,26 +302,24 @@ class Wardrobe {
 
   std::optional<Look> find(const Choice& choice) const {
     const std::scoped_lock lock(mutex_);
-    Look look{faces_[choice.face], hairs_[choice.face * hair_count() + choice.hair], outfits_[choice.outfit]};
-    if (!look.face || !look.hair || !look.outfit) return {};
-    return look;
+    const auto face = faces_.find(choice.face);
+    const auto hair = hairs_.find({choice.face, choice.hair});
+    const auto outfit = outfits_.find(choice.outfit);
+    const auto glasses = glasses_.find({choice.face, choice.glasses});
+    if (face == faces_.end() || hair == hairs_.end() || outfit == outfits_.end()) return {};
+    if (choice.glasses != 0 && glasses == glasses_.end()) return {};
+    return Look{face->second.face, face->second.model, hair->second, outfit->second, choice.glasses != 0 ? glasses->second : nullptr};
   }
 
-  // ชื่อว่างเมื่อยังสร้างไม่เสร็จ
-  std::wstring face_name(std::size_t index) const {
+  // ว่างเมื่อยังไม่เสร็จ ฉากแรกไม่ได้สร้างที่นี่
+  std::shared_ptr<const GpuProgram> scene(std::size_t index) const {
     const std::scoped_lock lock(mutex_);
-    return faces_[index] ? faces_[index]->name : std::wstring();
+    return scenes_.at(index);
   }
-  std::wstring hair_name(std::size_t index) const {
+  CritterModels critters() const {
     const std::scoped_lock lock(mutex_);
-    for (std::size_t i = index; i < hairs_.size(); i += hair_count()) {
-      if (hairs_[i]) return hairs_[i]->name;
-    }
-    return {};
-  }
-  std::wstring outfit_name(std::size_t index) const {
-    const std::scoped_lock lock(mutex_);
-    return outfits_[index] ? outfits_[index]->name : std::wstring();
+    const bool complete = std::all_of(critters_.begin(), critters_.end(), [](const auto& model) { return model != nullptr; });
+    return complete ? critters_ : CritterModels{};
   }
 
   void check() const {
@@ -296,35 +328,62 @@ class Wardrobe {
   }
 
  private:
+  using Model = std::shared_ptr<const GpuModel>;
+  using FittedKey = std::pair<std::size_t, std::size_t>;  // หน้า, แบบของผมหรือแว่นที่ปรับตามหน้านั้น
+  struct Head {
+    std::shared_ptr<const Face> face;
+    Model model;
+  };
   struct Job {
-    enum class Part { kFace, kHair, kOutfit } part;
-    std::size_t index;  // ของผมคือ หน้า * จำนวนทรง + ทรง
+    enum class Part { kFace, kHair, kOutfit, kGlasses, kScene, kCritter } part;
+    Choice choice;
     bool urgent;
+    std::size_t index = 0;  // ฉากหรือสัตว์
   };
 
   // ชิ้นที่ต้องสร้างต่อไป เรียกขณะถือ lock
   std::optional<Job> next() const {
-    using Part = Job::Part;
-    const std::size_t hair = wanted_.face * hair_count() + wanted_.hair;
-    if (!faces_[wanted_.face]) return Job{Part::kFace, wanted_.face, true};
-    if (!hairs_[hair]) return Job{Part::kHair, hair, true};
-    if (!outfits_[wanted_.outfit]) return Job{Part::kOutfit, wanted_.outfit, true};
-    for (std::size_t i = 0; i < faces_.size(); ++i) {
-      if (!faces_[i]) return Job{Part::kFace, i, false};
+    if (wanted_.empty()) return {};
+    if (const std::optional<Job> job = missing(wanted_.front(), true)) return job;
+    const auto scene_job = [this](std::size_t index, bool urgent) { return Job{Job::Part::kScene, wanted_.front(), urgent, index}; };
+    if (wanted_scene_ != 0 && !scenes_[wanted_scene_]) return scene_job(wanted_scene_, true);
+    for (std::size_t i = 0; want_critters_ && i < critters_.size(); ++i) {
+      if (!critters_[i]) return Job{Job::Part::kCritter, wanted_.front(), false, i};
     }
-    for (std::size_t i = 0; i < outfits_.size(); ++i) {
-      if (!outfits_[i]) return Job{Part::kOutfit, i, false};
+    for (const Choice& choice : wanted_) {
+      if (const std::optional<Job> job = missing(choice, false)) return job;
     }
-    for (std::size_t i = 0; i < hair_count(); ++i) {  // ผมของหน้าที่ใช้อยู่ก่อน
-      if (!hairs_[wanted_.face * hair_count() + i]) return Job{Part::kHair, wanted_.face * hair_count() + i, false};
-    }
-    for (std::size_t i = 0; i < hairs_.size(); ++i) {
-      if (!hairs_[i]) return Job{Part::kHair, i, false};
+    // ฉากถัดจากที่เลือกอยู่ก่อน
+    for (std::size_t i = 1; i < scenes_.size(); ++i) {
+      const std::size_t index = (wanted_scene_ + i) % scenes_.size();
+      if (index != 0 && !scenes_[index]) return scene_job(index, false);
     }
     return {};
   }
 
+  // ชิ้นแรกของชุดนี้ที่ยังไม่มี เรียกขณะถือ lock
+  std::optional<Job> missing(const Choice& choice, bool urgent) const {
+    if (!faces_.contains(choice.face)) return Job{Job::Part::kFace, choice, urgent};
+    if (!hairs_.contains({choice.face, choice.hair})) return Job{Job::Part::kHair, choice, urgent};
+    if (!outfits_.contains(choice.outfit)) return Job{Job::Part::kOutfit, choice, urgent};
+    if (choice.glasses != 0 && !glasses_.contains({choice.face, choice.glasses})) return Job{Job::Part::kGlasses, choice, urgent};
+    return {};
+  }
+
+  // ทิ้งของที่ไม่อยู่ในรายการ เรียกขณะถือ lock
+  void tidy() {
+    const auto needed = [this](auto matches) { return std::any_of(wanted_.begin(), wanted_.end(), matches); };
+    std::erase_if(faces_, [&](const auto& item) { return !needed([&](const Choice& c) { return c.face == item.first; }); });
+    std::erase_if(hairs_, [&](const auto& item) { return !needed([&](const Choice& c) { return FittedKey(c.face, c.hair) == item.first; }); });
+    std::erase_if(glasses_, [&](const auto& item) { return !needed([&](const Choice& c) { return FittedKey(c.face, c.glasses) == item.first; }); });
+    std::erase_if(outfits_, [&](const auto& item) { return !needed([&](const Choice& c) { return c.outfit == item.first; }); });
+  }
+
   void run(std::stop_token stop) try {
+    gpu_.use();
+    const struct Release {
+      ~Release() { Gpu::release(); }
+    } release;
     const GnmModel model((root_ / "models/gnm/gnm_head.npz").string());
     const GnmModel expressions((root_ / "models/gnm/gnm_openxr_head.npz").string());
     const FaceBuilder builder(model, expressions);
@@ -334,6 +393,7 @@ class Wardrobe {
         std::unique_lock lock(mutex_);
         changed_.wait(lock, stop, [&] { return (job = next()).has_value(); });
         if (stop.stop_requested()) return;
+        tidy();
         SetThreadPriority(GetCurrentThread(), job->urgent ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_LOWEST);
       }
       build(builder, *job);
@@ -343,45 +403,75 @@ class Wardrobe {
     failure_ = std::current_exception();
   }
 
+  Model upload(const std::vector<ModelPart>& parts) const {
+    auto model = std::make_shared<const GpuModel>(parts);
+    glFinish();  // ของต้องครบก่อน thread ที่วาดจะเห็น
+    gpu_.check("ส่งตัวละครขึ้นการ์ดจอ");
+    return model;
+  }
+
+  std::shared_ptr<const Face> built_face(std::size_t index) const {
+    const std::scoped_lock lock(mutex_);
+    return faces_.at(index).face;
+  }
+
   void build(const FaceBuilder& builder, const Job& job) {
+    const Choice& choice = job.choice;
     if (job.part == Job::Part::kFace) {
-      auto face = std::make_shared<const Face>(job.index < FaceBuilder::count() ? builder.build(job.index)
-                                                                               : load_photo_face(photo_, L"จากรูปของฉัน"));
+      Face face = choice.face < FaceBuilder::count() ? builder.build(choice.face) : load_photo_face(photo_);
       // สีหน้าส่งตามลำดับช่อง ทุกหัวจึงต้องมีช่องเดียวกัน
-      if (!channels_.empty() && face->expression_names != channels_) {
+      if (!channels_.empty() && face.expression_names != channels_) {
         throw std::runtime_error("ช่องสีหน้าของหัวจากรูปไม่ตรงกับหัวอื่น ให้สร้างหัวใหม่ด้วย create_head.ps1");
       }
-      channels_ = face->expression_names;
+      channels_ = face.expression_names;
+      const Model model = upload(face.parts);
+      for (ModelPart& part : face.parts) {  // เหลือไว้เฉพาะรูปทรงที่ใช้ปลูกผมและวางแว่น
+        part.offsets = {};
+        part.normal_offsets = {};
+        part.texture.release();
+        part.relief.release();
+      }
       const std::scoped_lock lock(mutex_);
-      faces_[job.index] = std::move(face);
+      faces_[choice.face] = {std::make_shared<const Face>(std::move(face)), model};
     } else if (job.part == Job::Part::kHair) {
-      std::shared_ptr<const Face> face;
-      {
-        const std::scoped_lock lock(mutex_);
-        face = faces_[job.index / hair_count()];
-      }
-      if (!face) {  // ผมงอกจากหนังศีรษะ ต้องมีหน้าก่อน
-        build(builder, {Job::Part::kFace, job.index / hair_count(), job.urgent});
-        return;
-      }
-      auto hair = std::make_shared<const Hair>(build_hair(job.index % hair_count(), *face));
+      const Model model = upload(build_hair(choice.hair, *built_face(choice.face)).parts);
       const std::scoped_lock lock(mutex_);
-      hairs_[job.index] = std::move(hair);
+      hairs_[{choice.face, choice.hair}] = model;
+    } else if (job.part == Job::Part::kGlasses) {
+      const Model model = upload(build_glasses(choice.glasses - 1, *built_face(choice.face)).parts);
+      const std::scoped_lock lock(mutex_);
+      glasses_[{choice.face, choice.glasses}] = model;
+    } else if (job.part == Job::Part::kScene) {
+      std::shared_ptr<const GpuProgram> program = SceneRenderer::compile(job.index);
+      glFinish();
+      gpu_.check("คอมไพล์ฉาก");
+      const std::scoped_lock lock(mutex_);
+      scenes_[job.index] = std::move(program);
+    } else if (job.part == Job::Part::kCritter) {
+      const Model model = upload(build_critter(static_cast<Species>(job.index)));
+      const std::scoped_lock lock(mutex_);
+      critters_[job.index] = model;
     } else {
-      auto outfit = std::make_shared<const Outfit>(build_outfit(job.index));
+      const Model model = upload(build_outfit(choice.outfit).parts);
       const std::scoped_lock lock(mutex_);
-      outfits_[job.index] = std::move(outfit);
+      outfits_[choice.outfit] = model;
     }
   }
 
   const fs::path root_, photo_;
+  const bool has_photo_;
+  const Gpu gpu_;  // context ของ thread นี้
   mutable std::mutex mutex_;
   std::condition_variable_any changed_;
-  std::vector<std::shared_ptr<const Face>> faces_;
-  std::vector<std::shared_ptr<const Hair>> hairs_;
-  std::vector<std::shared_ptr<const Outfit>> outfits_;
+  std::map<std::size_t, Head> faces_;
+  std::map<FittedKey, Model> hairs_, glasses_;
+  std::map<std::size_t, Model> outfits_;
+  std::vector<std::shared_ptr<const GpuProgram>> scenes_ = std::vector<std::shared_ptr<const GpuProgram>>(SceneRenderer::count());
+  CritterModels critters_;
   std::vector<std::string> channels_;  // ใช้เฉพาะใน thread ที่สร้าง
-  Choice wanted_;
+  std::vector<Choice> wanted_;
+  std::size_t wanted_scene_ = 0;
+  bool want_critters_ = false;
   std::exception_ptr failure_;
   std::jthread thread_;
 };
@@ -469,7 +559,7 @@ void print(Report report) {
     std::cout << "กล้อง: ไม่ได้ใช้หรือไม่มีภาพ\n";
     return;
   }
-  std::cout << std::format("กล้อง {:.1f} ภาพ/วินาที, จับหน้า {:.1f} ms, กล้องถึงจอ {:.1f} ms, เห็นหน้า {:.0f}% ({}/{})\n",
+  std::cout << std::format("กล้อง {:.1f} ภาพ/วินาที, จับหน้าและมือ {:.1f} ms, กล้องถึงจอ {:.1f} ms, เห็นหน้า {:.0f}% ({}/{})\n",
                            report.camera_frames / seconds, mean(report.track_ms), mean(report.latency_ms),
                            100.0 * report.faces / report.camera_frames, report.faces,
                            report.camera_frames);
@@ -511,19 +601,49 @@ GLFWmonitor* monitor_under(const cv::Rect& window) {
   return best;
 }
 
-enum Row { kFaceRow, kHairRow, kColorRow, kOutfitRow, kSceneRow };
+enum Row { kFaceRow, kHairRow, kColorRow, kOutfitRow, kGlassesRow, kSceneRow, kWeatherRow, kCritterRow };
+// แถวแว่น: ตามกล้อง, ไม่ใส่, แล้วจึงเป็นแบบของแว่น
+constexpr std::size_t kGlassesByCamera = 0, kNoGlasses = 1, kFirstGlasses = 2;
+constexpr std::size_t kCrittersOn = 0, kCritterChoices = 2;  // แถวสัตว์: มาก่อกวน, ปิด
+
+// แบบที่เลือกอยู่ในแต่ละแถวของแผง
+struct Selection {
+  std::array<std::size_t, kPanelRows> at{};
+  std::optional<Signature> own;  // ผมและเสื้อผ้าก่อนเปลี่ยนเป็นตัวละครที่มีชุดประจำตัว ไว้คืนเมื่อเปลี่ยนออก
+
+  // wearing คือกล้องเห็นว่าใส่แว่น
+  Choice choice(bool wearing) const {
+    const std::size_t row = at[kGlassesRow];
+    const std::size_t glasses = row == kGlassesByCamera ? (wearing ? 1 : 0) : row - kNoGlasses;
+    return {at[kFaceRow], at[kHairRow], at[kOutfitRow], glasses};
+  }
+
+  void set_face(std::size_t face) {
+    const auto signature_of = [](std::size_t index) {
+      return index < FaceBuilder::count() ? FaceBuilder::signature(index) : std::optional<Signature>();
+    };
+    const auto wear = [this](const Signature& look) { std::tie(at[kHairRow], at[kColorRow], at[kOutfitRow]) = std::tie(look.hair, look.hair_color, look.outfit); };
+    if (own) wear(*own);
+    own.reset();
+    at[kFaceRow] = face;
+    if (const std::optional<Signature> signature = signature_of(face)) {
+      own = Signature{at[kHairRow], at[kColorRow], at[kOutfitRow]};
+      wear(*signature);
+    }
+  }
+};
 
 class App {
  public:
   App(const Arguments& arguments, const fs::path& root, const cv::Rect& place)
-      : arguments_(arguments), gpu_(kTitle, place.size(), place.tl()), wardrobe_(root) {
+      : arguments_(arguments), gpu_(kTitle, place.size(), place.tl()), wardrobe_(root, gpu_) {
     GLFWwindow* window = gpu_.window();
     glfwSwapInterval(1);
     glfwSetWindowSizeLimits(window, 640, 480, GLFW_DONT_CARE, GLFW_DONT_CARE);
     hand_ = glfwCreateStandardCursor(GLFW_POINTING_HAND_CURSOR);
     listen_to(window);
     if (!arguments.still) {
-      camera_ = std::make_unique<CameraFeed>((root / "models/mediapipe/face_landmarker.task").string(), arguments.video);
+      camera_ = std::make_unique<CameraFeed>(root / "models/mediapipe", arguments.video);
     }
   }
 
@@ -539,7 +659,7 @@ class App {
       wardrobe_.check();
       if (camera_) camera_->check();
       const cv::Size size = framebuffer();
-      if (size.empty()) {  // ย่อหน้าต่างอยู่
+      if (size.empty() && !outlet_) {  // ย่อหน้าต่างอยู่
         glfwWaitEventsTimeout(0.05);
         continue;
       }
@@ -552,14 +672,20 @@ class App {
         save(size);
         break;
       }
+      if (size.empty()) {  // ไม่มีจอให้รอจังหวะ จึงรอภาพถัดไปของกล้องเสมือน
+        glfwWaitEventsTimeout(std::clamp(outlet_ ? outlet_->next() - now_seconds() : 0.0, 0.002, 0.03));
+        continue;
+      }
       glfwSwapBuffers(window);
       if (checking) measure();
     }
+    outlet_.reset();
     glfwHideWindow(window);  // ปิดให้เห็นทันที ระหว่างรอ thread อื่นจบ
     if (!checking) return 0;
     std::cout << std::format("{} หน้าต่าง {}x{}, ภาพแรกใน {:.1f} วินาที\n", gpu_.name(), framebuffer().width,
                              framebuffer().height, first_image);
     print(report_);
+    if (camera_) std::cout << std::format("แว่น: คะแนน {:.2f} ({})\n", eyewear_.evidence(), eyewear_.wearing() ? "ใส่" : "ไม่ใส่");
     return saved_ ? 0 : 1;
   }
 
@@ -587,9 +713,9 @@ class App {
   bool load() {
     glfwPollEvents();
     show_loading();
+    select(chosen_);
     stage_ = std::make_unique<Stage>();
-    // คอมไพล์ทุกฉากไว้ก่อน สลับฉากครั้งแรกจึงไม่ต้องรอ (จบที่ฉากแรก)
-    for (std::size_t i = SceneRenderer::count(); i-- > 0;) stage_->set_scene(i);
+    stage_->set_scene(scene_, weather_);  // ฉากอื่นคอมไพล์ต่อระหว่างใช้งาน
     while (!shown_) {
       glfwPollEvents();
       if (glfwWindowShouldClose(gpu_.window())) return false;
@@ -598,6 +724,7 @@ class App {
       show_loading();
     }
     warm_up();
+    if (arguments_.send) toggle_sending();
     return true;
   }
 
@@ -610,40 +737,60 @@ class App {
     stage_->draw(ActorPose{}, full, 0, size);
   }
 
-  Choice choice() const { return {chosen_[kFaceRow], chosen_[kHairRow], chosen_[kOutfitRow]}; }
-
   // ส่งสิ่งที่เลือกเข้าฉาก ถ้ายังสร้างไม่เสร็จก็ใช้ชุดเดิมไปก่อน
   void dress() {
-    stage_->set_hair_color(hair_colors()[chosen_[kColorRow]].bgr);
-    if (scene_ != chosen_[kSceneRow]) {
-      scene_ = chosen_[kSceneRow];
-      stage_->set_scene(scene_);
+    stage_->set_hair_color(hair_colors()[chosen_.at[kColorRow]].bgr);
+    dress_scene();
+    if (chosen_.at[kCritterRow] == kCrittersOn) {
+      stage_->set_critters(wardrobe_.critters());
+    } else {
+      stage_->set_critters({});
     }
-    const Choice wanted = choice();
+    const Choice wanted = chosen_.choice(eyewear_.wearing());
     if (shown_ == wanted) return;
     const std::optional<Look> look = wardrobe_.find(wanted);
     if (!look) return;
     const bool new_face = !shown_ || shown_->face != wanted.face;
-    if (new_face) stage_->set_face(*look->face);
-    if (new_face || shown_->hair != wanted.hair) stage_->set_hair(*look->hair);
-    if (!shown_ || shown_->outfit != wanted.outfit) stage_->set_outfit(*look->outfit);
+    if (new_face) stage_->set_face(*look->face, look->head);
+    if (new_face || shown_->hair != wanted.hair) stage_->set_hair(look->hair);
+    if (!shown_ || shown_->outfit != wanted.outfit) stage_->set_outfit(look->outfit);
+    stage_->set_glasses(look->glasses);
     if (!performer_) performer_ = std::make_unique<Performer>(look->face->expression_names);
     shown_ = wanted;
+  }
+
+  void dress_scene() {
+    const std::size_t scene = chosen_.at[kSceneRow];
+    if (scene_ == scene && weather_ == chosen_.at[kWeatherRow]) return;
+    if (!stage_->scene_ready(scene)) {
+      std::shared_ptr<const GpuProgram> program = wardrobe_.scene(scene);
+      if (!program) return;
+      stage_->add_scene(scene, std::move(program));
+    }
+    scene_ = scene;
+    weather_ = chosen_.at[kWeatherRow];
+    stage_->set_scene(scene_, weather_);
   }
 
   // รับผลจากกล้องทั้งหมดที่มาใหม่
   void hear() {
     if (!camera_) return;
     std::vector<Sighting> sightings = camera_->take();
+    const bool wore = eyewear_.wearing();
     for (const Sighting& sighting : sightings) {
       const bool lost = sighting.preview.empty();
       if (!lost) image_size_ = sighting.size;
-      if (!lost || has_frame_) performer_->observe(sighting.face, image_size_, sighting.seconds);
+      if (!lost || has_frame_) {
+        performer_->observe(sighting.face, image_size_, sighting.seconds);
+        arms_.observe(sighting.hands, sighting.face, image_size_, sighting.seconds);
+      }
+      eyewear_.observe(sighting.glasses, sighting.seconds);
       has_frame_ = !lost;
       heard_at_ = sighting.seconds;
       if (sighting.face) face_at_ = sighting.seconds;
       if (!lost) count_frame(sighting);
     }
+    if (eyewear_.wearing() != wore) select(chosen_);  // ให้สร้างแว่นของหน้านี้ไว้
     if (blank_preview_) {
       panel_.set_preview({}, {});
     } else if (!sightings.empty()) {
@@ -668,28 +815,75 @@ class App {
 
   void frame(cv::Size size, double now, float dt) {
     dress();
-    panel_.layout(size, dpi_scale());
+    const bool visible = !size.empty();
+    if (visible) panel_.layout(size, dpi_scale());
     hear();
-    const float shift = hidden_ ? 0 : panel_.right() / static_cast<float>(size.width);
-    stage_->draw(performer_->pose(now), orbit_.advance(dt, shift), 0, size);
-    if (!hidden_) panel_.draw(content(now), panel_.hit(mouse_), pressed_);
+    const float shift = hidden_ || !visible ? 0 : panel_.right() / static_cast<float>(size.width);
+    ActorPose pose = performer_->pose(now);
+    pose.limbs = arms_.pose(now);
+    StageView view = orbit_.advance(dt, shift);
+    view.seconds = now - started_;
+    if (visible) {
+      stage_->draw(pose, view, 0, size);
+      if (!hidden_) panel_.draw(content(now), panel_.hit(mouse_), pressed_);
+    }
+    if (outlet_) send(pose, view, now);
+  }
+
+  // ส่งภาพเดียวกันแบบไม่มีแผงและไม่กลับซ้ายขวา คนอื่นจึงเห็นเหมือนกล้องจริง
+  void send(const ActorPose& pose, StageView view, double now) {
+    outlet_->pump();
+    if (!outlet_->due(now)) return;
+    view.shift = 0;
+    view.mirrored = false;
+    stage_->draw(pose, view, outlet_->canvas(), VirtualCamera::size());
+    outlet_->send(now);
+  }
+
+  void toggle_sending() {
+    if (outlet_) {
+      outlet_.reset();
+      return;
+    }
+    if (!VirtualCamera::installed()) {
+      notify(L"ต้องติดตั้ง OBS Studio ก่อน");
+      return;
+    }
+    try {
+      outlet_ = std::make_unique<VirtualCamera>();
+    } catch (const std::exception&) {
+      notify(L"กล้องเสมือนถูกใช้อยู่ ปิดใน OBS ก่อน");
+    }
+  }
+
+  void notify(std::wstring text) {
+    notice_ = std::move(text);
+    notice_until_ = now_seconds() + 6;
   }
 
   PanelContent content(double now) const {
     PanelContent result;
-    result.values = {wardrobe_.face_name(chosen_[kFaceRow]), wardrobe_.hair_name(chosen_[kHairRow]),
-                     hair_colors()[chosen_[kColorRow]].name, wardrobe_.outfit_name(chosen_[kOutfitRow]),
-                     SceneRenderer::name(chosen_[kSceneRow])};
-    for (std::wstring& value : result.values) {
-      if (value.empty()) value = L"กำลังเตรียม…";
-    }
+    result.values = {Wardrobe::face_name(chosen_.at[kFaceRow]), hair_name(chosen_.at[kHairRow]),
+                     hair_colors()[chosen_.at[kColorRow]].name, outfit_name(chosen_.at[kOutfitRow]),
+                     glasses_value(), SceneRenderer::name(chosen_.at[kSceneRow]),
+                     SceneRenderer::has_weather(chosen_.at[kSceneRow]) ? weather_name(chosen_.at[kWeatherRow]) : L"ไม่มีอากาศ",
+                     chosen_.at[kCritterRow] == kCrittersOn ? L"มาก่อกวน" : L"ปิด"};
     result.zoom = orbit_.zoom_step();
+    result.sending = outlet_ != nullptr;
     std::tie(result.status, result.signal) = status(now);
     result.preview_note = blank_preview_ ? L"ซ่อนภาพกล้องในภาพบันทึก" : camera_ ? L"ยังไม่มีภาพจากกล้อง" : L"ไม่ใช้กล้อง";
     return result;
   }
 
+  std::wstring glasses_value() const {
+    const std::size_t row = chosen_.at[kGlassesRow];
+    if (row >= kFirstGlasses) return glasses_name(row - kFirstGlasses);
+    if (row == kNoGlasses) return L"ไม่ใส่";
+    return eyewear_.wearing() ? L"ตามกล้อง: ใส่" : L"ตามกล้อง";
+  }
+
   std::pair<std::wstring, Signal> status(double now) const {
+    if (now < notice_until_) return {notice_, Signal::kBad};
     if (!camera_) return {L"โหมดภาพนิ่ง ไม่ใช้กล้อง", Signal::kOff};
     if (heard_at_ == 0) return {L"กำลังเปิดกล้อง…", Signal::kWait};
     if (!has_frame_ || now - heard_at_ > 1.5) return {L"ไม่มีภาพจากกล้อง กำลังลองใหม่", Signal::kBad};
@@ -722,20 +916,44 @@ class App {
 
   // ---------- เมาส์และปุ่ม ----------
 
-  void step(std::size_t row, int direction) {
+  Selection stepped(std::size_t row, int direction) const {
     const std::array<std::size_t, kPanelRows> counts = {wardrobe_.faces(), hair_count(), hair_colors().size(),
-                                                        outfit_count(), SceneRenderer::count()};
-    chosen_[row] = (chosen_[row] + counts[row] + static_cast<std::size_t>(direction)) % counts[row];
-    wardrobe_.want(choice());
+                                                        outfit_count(), kFirstGlasses + glasses_count(),
+                                                        SceneRenderer::count(), weather_count(), kCritterChoices};
+    Selection result = chosen_;
+    const std::size_t value = (chosen_.at[row] + counts[row] + static_cast<std::size_t>(direction)) % counts[row];
+    if (row == kFaceRow) {
+      result.set_face(value);
+    } else {
+      result.at[row] = value;
+    }
+    return result;
   }
+
+  void select(const Selection& selection) {
+    chosen_ = selection;
+    // แบบถัดไปและก่อนหน้าของทุกแถวคือสิ่งที่น่าจะเลือกต่อ
+    const bool wearing = eyewear_.wearing();
+    std::vector<Choice> choices = {chosen_.choice(wearing)};
+    for (const int direction : {1, -1}) {
+      for (const Row row : {kFaceRow, kHairRow, kOutfitRow, kGlassesRow}) choices.push_back(stepped(row, direction).choice(wearing));
+    }
+    choices.push_back(chosen_.choice(!wearing));  // ใส่หรือถอดแว่นแล้วเปลี่ยนได้ทันที
+    wardrobe_.want(std::move(choices), chosen_.at[kSceneRow], chosen_.at[kCritterRow] == kCrittersOn);
+  }
+
+  void step(std::size_t row, int direction) { select(stepped(row, direction)); }
 
   void shuffle() {
     const auto pick = [this](std::size_t count) { return std::uniform_int_distribution<std::size_t>(0, count - 1)(random_); };
-    chosen_[kFaceRow] = pick(wardrobe_.faces());
-    chosen_[kHairRow] = pick(hair_count());
-    chosen_[kColorRow] = pick(hair_colors().size());
-    chosen_[kOutfitRow] = pick(outfit_count());
-    wardrobe_.want(choice());
+    Selection result = chosen_;
+    result.set_face(pick(wardrobe_.faces()));
+    if (!result.own) {  // ตัวละครที่มีชุดประจำตัวใช้ชุดของตัวเอง
+      result.at[kHairRow] = pick(hair_count());
+      result.at[kColorRow] = pick(hair_colors().size());
+      result.at[kOutfitRow] = pick(outfit_count());
+    }
+    select(result);
   }
 
   void calibrate() {
@@ -749,15 +967,18 @@ class App {
       case Control::Kind::kZoom: orbit_.set_zoom(kZoomSteps[static_cast<std::size_t>(control.index)]); break;
       case Control::Kind::kCalibrate: calibrate(); break;
       case Control::Kind::kRandom: shuffle(); break;
+      case Control::Kind::kSend: toggle_sending(); break;
       case Control::Kind::kNone: break;
     }
   }
 
   void key(int code, int mods) {
-    if (code >= GLFW_KEY_1 && code <= GLFW_KEY_5) {
+    if (code >= GLFW_KEY_1 && code < GLFW_KEY_1 + static_cast<int>(kPanelRows)) {
       step(static_cast<std::size_t>(code - GLFW_KEY_1), (mods & GLFW_MOD_SHIFT) ? -1 : 1);
     } else if (code == GLFW_KEY_Z) {
       orbit_.cycle_zoom();
+    } else if (code == GLFW_KEY_V) {
+      toggle_sending();
     } else if (code == GLFW_KEY_SPACE) {
       calibrate();
     } else if (code == GLFW_KEY_TAB) {
@@ -838,12 +1059,15 @@ class App {
   Panel panel_;
   std::unique_ptr<Stage> stage_;
   std::unique_ptr<Performer> performer_;
+  ArmPerformer arms_;
+  GlassesDetector eyewear_;
+  std::unique_ptr<VirtualCamera> outlet_;  // มีเฉพาะตอนส่งภาพ
   Wardrobe wardrobe_;
   std::unique_ptr<CameraFeed> camera_;  // ว่างเมื่อ --still
 
-  std::array<std::size_t, kPanelRows> chosen_{};
+  Selection chosen_;
   std::optional<Choice> shown_;
-  std::size_t scene_ = 0;
+  std::size_t scene_ = 0, weather_ = 0;
   std::mt19937 random_{std::random_device{}()};
   Orbit orbit_;
 
@@ -858,6 +1082,8 @@ class App {
   double heard_at_ = 0, face_at_ = 0, rate_since_ = 0;
   int rate_count_ = 0, rate_ = 0;
   bool has_frame_ = false;
+  std::wstring notice_;  // ข้อความชั่วคราวแทนสถานะ
+  double notice_until_ = 0;
 
   double started_ = 0, measured_from_ = 0, swapped_at_ = 0;
   std::vector<double> fresh_;  // เวลาของภาพกล้องที่ยังไม่ขึ้นจอ

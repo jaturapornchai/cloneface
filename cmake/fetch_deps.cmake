@@ -36,6 +36,9 @@ fetch(${GLR}/glr_head_large/metadata.json models/glr_metadata.json
 fetch(https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
       models/mediapipe/face_landmarker.task
       SHA256=64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff)
+fetch(https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
+      models/mediapipe/hand_landmarker.task
+      SHA256=fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1)
 
 # รูปทดสอบ: ใบหน้าสังเคราะห์ของ Google (ไม่ใช่คนจริง)
 set(SAMPLES "https://raw.githubusercontent.com/google/GNM/69a73d4e70c0daacdb2af9e71cc8e52260868781/gnm/prediction/fitter/sample_data")

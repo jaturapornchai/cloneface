@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "core/zip.h"
+#include "live_face/model_image.h"
 
 namespace cloneface {
 
@@ -44,31 +45,6 @@ constexpr std::array<std::size_t, 146> kBlendshapePoints = {
     377, 378, 379, 380, 381, 382, 384, 385, 386, 387, 388, 389, 390, 397, 398, 400, 402, 405, 409, 415, 454,
     466, 468, 469, 470, 471, 472, 473, 474, 475, 476, 477};
 
-float sigmoid(float value) { return 1 / (1 + std::exp(-value)); }
-
-std::vector<char> take(std::map<std::string, std::vector<char>>& files, const std::string& name) {
-  const auto file = files.find(name);
-  if (file == files.end()) throw std::runtime_error("ไฟล์โมเดล MediaPipe ไม่มี " + name);
-  return std::move(file->second);
-}
-
-// ตัดภาพตามกรอบเอียงแล้วย่อขยายให้เต็มสี่เหลี่ยมจัตุรัส
-cv::Mat crop(const cv::Mat& rgb, const cv::RotatedRect& region, int size, int border) {
-  cv::Point2f corners[4];  // ล่างซ้าย, บนซ้าย, บนขวา, ล่างขวา
-  region.points(corners);
-  const auto side = static_cast<float>(size);
-  const cv::Point2f target[3] = {{0, side}, {0, 0}, {side, 0}};
-  cv::Mat result;
-  cv::warpAffine(rgb, result, cv::getAffineTransform(corners, target), {size, size}, cv::INTER_LINEAR, border);
-  return result;
-}
-
-void set_image(TfliteModel& model, const cv::Mat& rgb, double scale, double offset) {
-  cv::Mat values;
-  rgb.convertTo(values, CV_32F, scale, offset);
-  model.set_input(values.ptr<float>(), values.total() * 3);
-}
-
 float tilt_degrees(cv::Point2f right_eye, cv::Point2f left_eye) {
   return cv::fastAtan2(left_eye.y - right_eye.y, left_eye.x - right_eye.x);
 }
@@ -93,11 +69,6 @@ struct Candidate {
   cv::Rect2f box;  // สัดส่วน 0-1 ของภาพที่ส่งเข้าโมเดล
   cv::Point2f eyes[2];
 };
-
-float overlap(const cv::Rect2f& a, const cv::Rect2f& b) {
-  const float shared = (a & b).area();
-  return shared / (a.area() + b.area() - shared);
-}
 
 // เฉลี่ยกรอบที่ทับกับกรอบที่มั่นใจที่สุด ถ่วงด้วยความมั่นใจ
 Candidate merge_best(const std::vector<Candidate>& candidates) {

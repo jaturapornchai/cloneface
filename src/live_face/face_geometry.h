@@ -1,10 +1,14 @@
 #pragma once
 
 #include <Eigen/Core>
+#include <numbers>
 #include <opencv2/core.hpp>
 #include <vector>
 
 namespace cloneface {
+
+// กล้องสมมติของ MediaPipe: มุมรับภาพแนวตั้ง 63 องศา
+inline constexpr float kVerticalFov = 63.0f * std::numbers::pi_v<float> / 180;
 
 // หาท่าหัวจากจุดบนหน้าเทียบกับหน้ามาตรฐานของ MediaPipe
 // ใช้วิธีเดียวกับ face_geometry/libs/geometry_pipeline.cc
