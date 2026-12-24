@@ -367,68 +367,84 @@ Path glide(const Vector3f& from, const Vector3f& to, float t, bool slow, float a
   return {here, ahead.normalized()};
 }
 
+// บนบ่าข้างที่สัตว์เข้ามา ห่างจากแก้มและหู
+Vector3f on_shoulder(const Moment& m) { return Vector3f(m.side * kShoulderPerch, m.around.shoulder, 0.012f) + m.around.sway; }
+
 BirdPose bird(const Moment& m) {
   // ซูมใกล้เกาะบ่า เพราะบนหัวอยู่พ้นภาพ ซูมออกเกาะบนหัว
   constexpr float kFly = 1.7f;
   const Surroundings& a = m.around;
   const float t = m.t, leave = m.length - kFly;
-  const Vector3f perch = m.close ? Vector3f(Vector3f(m.side * 0.128f, a.shoulder, 0.012f) + a.sway) : Vector3f((a.head * a.crown.homogeneous()).head<3>());
-  const float z = 0.22f, edge = m.outside(z, 0.25f);
-  const Vector3f from = m.front({m.side * edge, a.target.y() + 0.55f * m.half_height(z), z}), to = m.front({-m.side * edge, a.target.y() + 0.75f * m.half_height(z), z});
-  const float air = 1 - during(t, kFly - 0.1f, leave + 0.1f, 0.22f);
-  const float hop = m.close ? 0 : 0.012f * std::max(0.0f, std::sin(2 * kPi * during(t, 4.2f, 4.9f, 0.3f)));
+  const Vector3f perch = m.close ? on_shoulder(m) : Vector3f((a.head * a.crown.homogeneous()).head<3>());
+  // เกาะบ่าแล้วกลับออกข้างเดิม จะได้ไม่บินผ่านหน้า
+  const float z = m.close ? 0.06f : 0.22f, edge = m.outside(z, 0.25f), exit = m.close ? m.side : -m.side;
+  const Vector3f from = m.front({m.side * edge, a.target.y() + 0.55f * m.half_height(z), z}), to = m.front({exit * edge, a.target.y() + 0.75f * m.half_height(z), z});
+  const bool flying = t < kFly || t > leave;
+  const Path path = t < kFly ? glide(from, perch, t / kFly, true, 0.05f) : glide(perch, to, std::max(0.0f, t - leave) / kFly, false, 0.03f);
+  const float prone = smooth(0.04f, 0.30f, (path.at - perch).norm());  // ตั้งตัวขึ้นเมื่อใกล้ที่เกาะ
+  const float climb = -0.5f * std::asin(std::clamp(path.ahead.y(), -1.0f, 1.0f));
 
   BirdPose s;
-  const float toward = m.turned() + (m.close ? -m.side * 0.25f : 0.45f * jerk(t, 2.7f, 5));
-  Matrix3f facing = turn_y(toward);
-  if (t < kFly || t > leave) {
-    const Path path = t < kFly ? glide(from, perch, t / kFly, true, 0.05f) : glide(perch, to, (t - leave) / kFly, false, 0.03f);
-    s.at = path.at;
-    const Matrix3f heading = turn_y(std::atan2(path.ahead.x(), path.ahead.z())) * turn_x(-0.5f * std::asin(std::clamp(path.ahead.y(), -1.0f, 1.0f)));
-    facing = Quaternionf(facing).slerp(smooth(0.05f, 0.8f, air), Quaternionf(heading)).toRotationMatrix();
+  float show, turning = 0;
+  if (m.close) {
+    // กางปีกได้เฉพาะตอนหันข้าง ปีกจึงชี้ไปหน้าและหลัง ไม่ถึงแก้ม
+    const float inward = std::max(1 - smooth(kFly + 0.25f, kFly + 0.75f, t), during(t, 5.4f, 7.7f, 0.45f)), outward = smooth(leave - 0.05f, leave + 0.50f, t);
+    const float ahead = m.turned() - m.side * 0.25f, sideways = m.side * kPi / 2;
+    s.facing = turn_y(mix(mix(ahead, -sideways, inward), sideways, outward)) * turn_x(climb * prone);
+    s.open = std::max(1 - smooth(kFly, kFly + 0.25f, t), smooth(leave + 0.25f, leave + 0.60f, t));
+    show = during(t, 6.0f, 7.1f, 0.2f);
+    turning = 4 * inward * (1 - inward) * (t > kFly);
   } else {
-    s.at = perch + Vector3f(0, hop, 0);
+    const float air = 1 - during(t, kFly - 0.1f, leave + 0.1f, 0.22f);
+    const Matrix3f heading = turn_y(std::atan2(path.ahead.x(), path.ahead.z())) * turn_x(climb);
+    s.facing = Quaternionf(turn_y(m.turned() + 0.45f * jerk(t, 2.7f, 5))).slerp(flying ? smooth(0.05f, 0.8f, air) : 0, Quaternionf(heading)).toRotationMatrix();
+    s.open = air;
+    show = during(t, 6.0f, 7.0f, 0.18f);
   }
-  s.facing = facing;
-  s.lean = mix(0.12f + 0.05f * std::sin(1.1f * t), 1.0f, air);
+  const float air = s.open;
+  // กระโดดเบาๆ ตอนหมุนตัวบนบ่า และตอนอยู่บนหัว
+  const float hop = m.close ? 0.010f * turning : 0.012f * std::max(0.0f, std::sin(2 * kPi * during(t, 4.2f, 4.9f, 0.3f)));
+  s.at = flying ? path.at : Vector3f(perch + Vector3f(0, hop, 0));
+  s.lean = mix(0.12f + 0.05f * std::sin(1.1f * t), 1.0f, prone * flying) - 0.22f * air * (1 - prone);
   // กระพือปีกโชว์กลางทางหนึ่งครั้ง
-  const float show = during(t, 6.0f, 7.0f, 0.18f);
   s.open = std::max(air, show);
   const float beat = 2 * kPi * 7.5f * t;
   s.beat = 0.25f + mix(0.55f, 0.95f, air) * std::sin(beat);
   s.beat_tip = 0.45f * std::sin(beat - 1.0f);
-  const float preen = during(t, 3.0f, 4.1f, 0.2f);
-  s.yaw = (1 - air) * (0.75f * jerk(t, 0.9f, 41) + preen * (m.close ? -m.side * 0.6f : 0));
-  s.pitch = (1 - air) * (0.22f * jerk(t, 0.7f, 83) + preen * (0.75f + 0.25f * std::sin(2 * kPi * 4 * t)));
-  s.roll = (1 - air) * 0.45f * jerk(t, 1.3f, 121);
+  const float preen = during(t, 3.0f, 4.1f, 0.2f), calm = 1 - s.open;
+  s.yaw = calm * (0.75f * jerk(t, 0.9f, 41) + preen * (m.close ? -m.side * 0.6f : 0));
+  s.pitch = calm * (0.22f * jerk(t, 0.7f, 83) + preen * (0.75f + 0.25f * std::sin(2 * kPi * 4 * t)));
+  s.roll = calm * 0.45f * jerk(t, 1.3f, 121);
   s.blink = blink_at(t, 1.7f, 0);
   s.tail = 0.10f * std::sin(2.3f * t) - 0.25f * s.open;
   return s;
 }
 
 std::array<Matrix4f, kLimbMatrices> butterfly(const Moment& m) {
-  // บินวนแล้วเกาะปลายจมูก
+  // บินวนรอบหน้าหนึ่งรอบ เกาะบ่า แล้ววนอีกรอบก่อนกลับออกข้างเดิม
   constexpr float kNear = 4.5f;
-  const Surroundings& a = m.around;
   const float t = m.t, leave = m.length - kNear, h = m.half_height(0.15f);
-  const Vector3f nose = (a.head * a.nose.homogeneous()).head<3>();
+  const Vector3f perch = on_shoulder(m) + Vector3f(0, 0.020f, 0.010f), face = m.face();
   const auto wander = [&](float at) {
-    const float far = std::max(1 - smooth(0, kNear, at), smooth(leave, m.length, at));
-    const float side = at < m.length / 2 ? m.side : -m.side;
-    const float loose = std::max(1 - smooth(kNear - 1.6f, kNear, at), smooth(leave, leave + 1.2f, at));
-    const Vector3f roam(0.45f * h * std::sin(1.9f * at) + side * far * m.outside(0.15f, 0.06f),
-                        0.38f * h * std::sin(2.7f * at + 1) + 0.05f * h * std::sin(11 * at) + 0.2f * h * loose, 0.09f + 0.05f * std::sin(1.3f * at));
-    return Vector3f(nose + loose * m.front(roam));
+    const float apart = std::max({kNear - at, at - leave, 0.0f});  // วินาทีที่ห่างจากช่วงเกาะ
+    const float loose = smooth(0, 1.2f, apart), far = smooth(kNear - 1.4f, kNear, apart);
+    // วงโคจรกว้างพอที่ปีกไม่บังจมูก เริ่มและจบทางข้างที่เกาะ
+    const float angle = 2 * kPi * apart / (kNear - 0.4f);
+    const Vector3f roam(m.side * (std::max(0.60f * h, 0.105f) * std::cos(angle) + far * m.outside(0.15f, 0.06f)),
+                        std::max(0.52f * h, 0.090f) * std::sin(angle) + 0.05f * h * std::sin(11 * at) + 0.03f * h * std::sin(5.3f * at), 0.06f + 0.03f * std::sin(1.3f * at));
+    // อ้อมออกข้างก่อนลง จะได้ไม่มุดผ่านผม
+    const Vector3f around_hair = m.front({m.side * 0.09f * std::sin(kPi * loose), 0, 0.04f * std::sin(kPi * loose)});
+    return Vector3f(perch + loose * (face + m.front(roam) - perch) + around_hair);
   };
   const Vector3f at = wander(t), ahead = wander(t + 0.05f) - wander(t - 0.05f);
-  const float resting = during(t, kNear - 0.15f, leave + 0.15f, 0.2f);
+  const float resting = during(t, kNear - 0.35f, leave + 0.35f, 0.4f);
   const float heading = ahead.norm() > 1e-4f ? std::atan2(ahead.x(), ahead.z()) : 0;
   const Matrix3f flying = turn_y(heading) * turn_x(-0.35f);
-  // เกาะบนสันจมูก หัวชี้ขึ้น ปีกหันหากล้อง
-  const Matrix3f landed = a.head.topLeftCorner<3, 3>() * turn_x(-1.05f);
+  // เกาะเฉียงบนบ่า หัวชี้ขึ้น หลังปีกหันหากล้อง
+  const Matrix3f landed = turn_y(kPi + m.turned() + m.side * 0.35f) * turn_x(-0.85f);
   const Matrix3f facing = Quaternionf(flying).slerp(resting, Quaternionf(landed)).toRotationMatrix();
   const float beat = mix(0.35f + 1.05f * std::sin(2 * kPi * 9 * t), 0.75f + 0.60f * std::sin(2 * kPi * 0.55f * t), resting);
-  const float size = mix(1.0f, 1.7f, a.rise);
+  const float size = mix(1.0f, 1.7f, m.around.rise);
   const Matrix4f body = placed(at, facing, size);
   std::array<Matrix4f, kLimbMatrices> result;
   result.fill(Matrix4f::Identity());

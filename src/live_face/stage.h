@@ -57,7 +57,6 @@ class Stage {
   std::shared_ptr<const GpuModel> face_, hair_, outfit_, glasses_;
   CritterModels critter_models_;
   Critters critters_;
-  Eigen::Vector3f nose_ = Eigen::Vector3f::Zero();  // ปลายจมูกในท่าปั้น
   cv::Vec3f skin_tone_{1, 1, 1}, hair_color_{1, 1, 1};
   Eigen::Matrix<float, 3, kJointCount> joints_;
   std::vector<std::int32_t> joint_parents_;

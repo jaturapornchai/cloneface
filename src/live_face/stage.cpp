@@ -644,12 +644,6 @@ void Stage::set_face(const Face& face, std::shared_ptr<const GpuModel> model) {
   skin_tone_ = face.skin_tone;
   joints_ = face.joints;
   joint_parents_ = face.joint_parents;
-  nose_.setZero();
-  for (const ModelPart& part : face.parts) {
-    for (Eigen::Index v = 0; v < part.positions.rows(); ++v) {
-      if (std::abs(part.positions(v, 0)) < 0.006f && part.positions(v, 2) > nose_.z()) nose_ = part.positions.row(v).transpose();
-    }
-  }
 }
 
 void Stage::draw_model(const GpuProgram& program, const GpuModel& model, float strands, Pieces pieces) const {
@@ -777,7 +771,6 @@ void Stage::draw(ActorPose pose, const StageView& view, GLuint framebuffer, cv::
     for (const auto& model : {outfit_, face_, hair_}) {
       if (model) around.crown.y() = std::max(around.crown.y(), model->crown());
     }
-    around.nose = nose_;
     around.shoulder = outfit_ ? outfit_->shoulder() : 0.0f;
     critters = critters_.step(around);
   }

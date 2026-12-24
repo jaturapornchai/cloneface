@@ -13,8 +13,10 @@
 #include <thread>
 
 #include "build_head/gpu.h"
+#include "live_face/critters.h"
 #include "live_face/glasses.h"
 #include "live_face/glasses_detector.h"
+#include "live_face/outfit.h"
 #include "live_face/stage.h"
 #include "live_face/virtual_camera.h"
 #include "live_face/weather.h"
@@ -158,6 +160,8 @@ void test_critters(Stage& stage) {
   const GpuTarget target({&color});
   CritterModels models;
   for (std::size_t i = 0; i < kSpeciesCount; ++i) models[i] = std::make_shared<GpuModel>(build_critter(static_cast<Species>(i)));
+  const auto unseen = std::make_shared<GpuModel>(std::vector<ModelPart>{});
+  stage.set_outfit(std::make_shared<GpuModel>(build_outfit(0).parts));  // นกและผีเสื้อเกาะบนบ่าเสื้อ
   double seconds = 1000;
   for (std::size_t scene = 0; scene < SceneRenderer::count(); ++scene) {
     stage.set_scene(scene, 0);
@@ -165,7 +169,11 @@ void test_critters(Stage& stage) {
       for (std::size_t i = 0; i < kSpeciesCount; ++i, seconds += 60) {
         // เวลาเดียวกันทั้งสองภาพ จึงต่างกันเฉพาะสัตว์
         const StageView arriving{.zoom = zoom, .seconds = seconds}, there{.zoom = zoom, .seconds = seconds + 6};
-        stage.set_critters(models);
+        // ให้เห็นเฉพาะตัวที่เรียก ตัวอื่นที่แวะมาเองจะได้ไม่ถูกนับแทน
+        CritterModels only;
+        only.fill(unseen);
+        only[i] = models[i];
+        stage.set_critters(only);
         stage.call_critter(static_cast<Species>(i), seconds);
         painted(stage, arriving, color, target, size);
         const cv::Mat with = painted(stage, there, color, target, size);
@@ -184,6 +192,51 @@ void test_critters(Stage& stage) {
       }
     }
   }
+}
+
+// นกต้องไม่จมเข้าหัว ผีเสื้อต้องไม่บังจมูก ตั้งแต่เข้ามาจนออกไป
+void test_critters_keep_clear() {
+  Surroundings around;
+  around.target = Vector3f(0, 0.292f, 0.035f);
+  around.eye = Vector3f(0, 0.292f, 0.9f);
+  around.tangent = 0.2f;
+  around.crown = Vector3f(0, 0.42f, 0);
+  around.shoulder = 0.155f;
+  const Vector3f nose(0, 0.28f, 0.115f), head(0, 0.29f, 0), head_size(0.080f, 0.130f, 0.105f);
+  const auto moved = [](const Eigen::Matrix4f& bone, const Vector3f& p) { return Vector3f((bone * p.homogeneous()).head<3>()); };
+  double inside = 10, covering = 10;
+  Critters critters;
+  double start = 100;
+  for (int visit = 0; visit < 12; ++visit, start += 40) {
+    critters.call(visit % 2 == 0 ? Species::kBird : Species::kButterfly, start);
+    for (double t = 0; t < 14; t += 1.0 / 60) {
+      around.seconds = start + t;
+      for (const CritterFrame& frame : critters.step(around)) {
+        const auto& bones = frame.bones;
+        if (frame.species == Species::kBird) {
+          std::vector<Vector3f> points{moved(bones[kBirdHead], {0, 0.146f, 0.060f})};
+          for (const float side : {1.0f, -1.0f}) {
+            const Eigen::Matrix4f& tip = bones[side > 0 ? kLeftWing + 1 : kLeftWing + 3];
+            if (tip.col(0).head<3>().norm() < 0.5f) continue;  // หุบอยู่
+            for (const Vector3f& p : {Vector3f(0.10f, 0.10f, 0), Vector3f(0.13f, 0.10f, -0.08f), Vector3f(0.20f, 0.10f, -0.03f)}) points.push_back(moved(tip, {side * p.x(), p.y(), p.z()}));
+          }
+          for (const Vector3f& p : points) inside = std::min(inside, static_cast<double>((p - head).cwiseQuotient(head_size).norm()));
+        } else if (frame.species == Species::kButterfly) {
+          for (const auto& [bone, side] : {std::pair{kButterflyLeft, 1.0f}, std::pair{kButterflyRight, -1.0f}}) {
+            for (const Vector3f& p : {Vector3f(0.01f, 0.0075f, 0), Vector3f(0.033f, 0.0088f, 0.023f), Vector3f(0.024f, 0.0083f, -0.020f)}) {
+              const Vector3f at = moved(bones[bone], {side * p.x(), p.y(), p.z()});
+              if (at.z() > around.eye.z()) continue;
+              // จุดที่ทับบนระนาบจมูกเมื่อมองจากกล้อง
+              const Vector3f seen = around.eye + (at - around.eye) * ((nose.z() - around.eye.z()) / (at.z() - around.eye.z()));
+              covering = std::min(covering, static_cast<double>((seen - nose).norm()));
+            }
+          }
+        }
+      }
+    }
+  }
+  at_least("นกไม่จมเข้าหัว (1 คือผิวหัว)", inside, 1);
+  at_least("ผีเสื้อห่างจากจมูก (เมตร)", covering, 0.02);
 }
 
 // อ่านกลับจากหน่วยความจำที่กล้องเสมือนของ OBS อ่าน
@@ -248,6 +301,7 @@ int main(int argc, char** argv) try {
   if (argc < 2) throw std::invalid_argument("ใช้: test_phase7 <โฟลเดอร์โปรเจกต์>");
   test_wind();
   test_hair_inertia();
+  test_critters_keep_clear();
   Gpu gpu;
   const fs::path root = argv[1];
   const GnmModel model((root / "models/gnm/gnm_head.npz").string());

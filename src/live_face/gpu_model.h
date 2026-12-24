@@ -8,6 +8,8 @@
 
 namespace cloneface {
 
+constexpr float kShoulderPerch = 0.170f;  // จากกลางตัวถึงที่เกาะบนบ่า
+
 // ชิ้นส่วนของตัวละครบนการ์ดจอ มีเฉพาะของที่ใช้ร่วมกันข้าม context ได้
 // จึงสร้างจาก thread อื่นที่มี context ร่วมกันได้ โดยตัววาดไม่ต้องหยุดรอ
 class GpuModel {

@@ -47,12 +47,12 @@ std::vector<float> offset_data(const ModelPart& part) {
   return data;
 }
 
-// ความสูงของผิวบนสุดในแท่งตั้งรอบ (x, z) ไม่นับเส้นผมไม่กี่เส้นที่ชี้โด่
-float top_at(const std::vector<ModelPart>& parts, float x, float z, float radius) {
+// ความสูงของผิวบนสุดในแท่งตั้งรอบ (x, z) นับเฉพาะผิวที่หงายขึ้นอย่างน้อย upward ไม่นับเส้นผมไม่กี่เส้นที่ชี้โด่
+float top_at(const std::vector<ModelPart>& parts, float x, float z, float radius, float upward) {
   std::vector<float> heights;
   for (const ModelPart& part : parts) {
     for (Eigen::Index v = 0; v < part.positions.rows(); ++v) {
-      if (std::hypot(part.positions(v, 0) - x, part.positions(v, 2) - z) < radius) heights.push_back(part.positions(v, 1));
+      if (part.normals(v, 1) >= upward && std::hypot(part.positions(v, 0) - x, part.positions(v, 2) - z) < radius) heights.push_back(part.positions(v, 1));
     }
   }
   if (heights.empty()) return -10;
@@ -89,7 +89,7 @@ GpuModel::Piece::~Piece() {
   glDeleteBuffers(3, buffers);
 }
 
-GpuModel::GpuModel(const std::vector<ModelPart>& parts) : crown_(top_at(parts, 0, 0, 0.03f)), shoulder_(top_at(parts, 0.128f, 0.012f, 0.012f)) {
+GpuModel::GpuModel(const std::vector<ModelPart>& parts) : crown_(top_at(parts, 0, 0, 0.03f, -1)), shoulder_(top_at(parts, kShoulderPerch, 0.012f, 0.012f, 0.6f)) {
   for (const ModelPart& part : parts) pieces_.push_back(std::make_unique<Piece>(part));
 }
 

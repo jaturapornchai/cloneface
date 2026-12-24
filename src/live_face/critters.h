@@ -23,7 +23,7 @@ struct Surroundings {
   bool weightless = false;
   Eigen::Matrix4f head = Eigen::Matrix4f::Identity();  // จากท่าปั้นของหัวไปท่าตอนนี้
   Eigen::Vector3f sway = Eigen::Vector3f::Zero();
-  Eigen::Vector3f crown = Eigen::Vector3f::Zero(), nose = Eigen::Vector3f::Zero();  // บนหัวในท่าปั้น
+  Eigen::Vector3f crown = Eigen::Vector3f::Zero();  // บนหัวในท่าปั้น
   float shoulder = 0;    // ความสูงของบ่า
 };
 
